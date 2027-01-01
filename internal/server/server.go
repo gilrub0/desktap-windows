@@ -14,22 +14,35 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"desktap/internal/audio"
 	"desktap/internal/auth"
 	"desktap/internal/config"
 	"desktap/internal/input"
 	"desktap/internal/netinfo"
 )
 
-const AppVersion = "1.0.0"
+const AppVersion = "1.1.0"
 
-// Server exposes DeskTap's embedded PWA, pairing REST endpoints, and input WebSocket.
+// Options configures optional capabilities on DeskTap's HTTP/WebSocket Server.
+type Options struct {
+	Audio            audio.Engine
+	CACertPEM        []byte
+	OnMicChanged     func(live bool, vbInstalled bool)
+	OnInstallVBCable func() error
+}
+
+// Server exposes DeskTap's embedded PWA, pairing REST endpoints, audio status, and input/mic WebSocket.
 type Server struct {
-	cfg      config.Config
-	authMgr  *auth.Manager
-	ctrl     input.Controller
-	webFS    fs.FS
-	hostName string
-	mux      *http.ServeMux
+	cfg              config.Config
+	authMgr          *auth.Manager
+	ctrl             input.Controller
+	audioEng         audio.Engine
+	caCertPEM        []byte
+	onMicChanged     func(live bool, vbInstalled bool)
+	onInstallVBCable func() error
+	webFS            fs.FS
+	hostName         string
+	mux              *http.ServeMux
 
 	wsMu     sync.Mutex
 	activeWS *wsClient
@@ -49,18 +62,29 @@ func (c *wsClient) sendJSON(v any) error {
 }
 
 // New constructs a DeskTap HTTP/WebSocket Server.
-func New(cfg config.Config, authMgr *auth.Manager, ctrl input.Controller, webFS fs.FS) *Server {
+func New(cfg config.Config, authMgr *auth.Manager, ctrl input.Controller, webFS fs.FS, opts ...Options) *Server {
 	hostName, err := os.Hostname()
 	if err != nil || hostName == "" {
 		hostName = "Windows PC"
 	}
+	var opt Options
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	if opt.Audio == nil {
+		opt.Audio = audio.NewMockEngine(false)
+	}
 	s := &Server{
-		cfg:      cfg,
-		authMgr:  authMgr,
-		ctrl:     ctrl,
-		webFS:    webFS,
-		hostName: hostName,
-		mux:      http.NewServeMux(),
+		cfg:              cfg,
+		authMgr:          authMgr,
+		ctrl:             ctrl,
+		audioEng:         opt.Audio,
+		caCertPEM:        opt.CACertPEM,
+		onMicChanged:     opt.OnMicChanged,
+		onInstallVBCable: opt.OnInstallVBCable,
+		webFS:            webFS,
+		hostName:         hostName,
+		mux:              http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
@@ -83,7 +107,7 @@ func (s *Server) Handler() http.Handler {
 	})
 }
 
-// KickActiveSession notifies and closes any active WebSocket client and releases held keys.
+// KickActiveSession notifies and closes any active WebSocket client, stops mic audio, and releases held keys.
 func (s *Server) KickActiveSession(reason string) {
 	s.wsMu.Lock()
 	cl := s.activeWS
@@ -91,15 +115,37 @@ func (s *Server) KickActiveSession(reason string) {
 	s.wsMu.Unlock()
 
 	if cl != nil {
+		s.stopMic()
 		_ = cl.sendJSON(map[string]any{"type": "revoked", "reason": reason})
 		_ = cl.conn.Close()
 		s.ctrl.ReleaseAll()
 	}
 }
 
+// MuteMic immediately stops remote microphone playback and notifies the connected phone.
+func (s *Server) MuteMic() {
+	s.stopMic()
+	s.BroadcastAudioStatus()
+}
+
+// BroadcastAudioStatus pushes refreshed audio/VB-CABLE readiness to the connected phone & PC tray.
+func (s *Server) BroadcastAudioStatus() {
+	st := s.audioEng.Status()
+	if s.onMicChanged != nil {
+		s.onMicChanged(st.MicActive, st.VBCableInstalled)
+	}
+	s.wsMu.Lock()
+	cl := s.activeWS
+	s.wsMu.Unlock()
+	if cl != nil {
+		_ = cl.sendJSON(map[string]any{"type": "audio_status", "audio": st})
+	}
+}
+
 // NotifyPause informs the connected phone whether input is currently paused on the PC.
 func (s *Server) NotifyPause(paused bool) {
 	if paused {
+		s.stopMic()
 		s.ctrl.ReleaseAll()
 	}
 	s.wsMu.Lock()
@@ -107,11 +153,27 @@ func (s *Server) NotifyPause(paused bool) {
 	s.wsMu.Unlock()
 	if cl != nil {
 		_ = cl.sendJSON(map[string]any{"type": "pause", "paused": paused})
+		if paused {
+			_ = cl.sendJSON(map[string]any{"type": "audio_status", "audio": s.audioEng.Status()})
+		}
+	}
+}
+
+func (s *Server) stopMic() {
+	wasActive := s.audioEng.IsActive()
+	s.audioEng.Stop()
+	if wasActive && s.onMicChanged != nil {
+		st := s.audioEng.Status()
+		s.onMicChanged(false, st.VBCableInstalled)
 	}
 }
 
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/info", s.handleInfo)
+	s.mux.HandleFunc("/api/ca.crt", s.handleCACert)
+	s.mux.HandleFunc("/api/audio/status", s.handleAudioStatus)
+	s.mux.HandleFunc("/api/audio/device", s.handleAudioDevice)
+	s.mux.HandleFunc("/api/audio/install-vbcable", s.handleInstallVBCable)
 	s.mux.HandleFunc("/api/session/request", s.handleSessionRequest)
 	s.mux.HandleFunc("/api/session/verify", s.handleSessionVerify)
 	s.mux.HandleFunc("/api/session/logout", s.handleSessionLogout)
@@ -119,7 +181,6 @@ func (s *Server) registerRoutes() {
 
 	fileServer := http.FileServer(http.FS(s.webFS))
 	s.mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Prevent stale mobile browser caches during updates
 		if r.URL.Path == "/" || strings.HasSuffix(r.URL.Path, ".html") || strings.HasSuffix(r.URL.Path, ".js") || strings.HasSuffix(r.URL.Path, ".css") {
 			w.Header().Set("Cache-Control", "no-cache")
 		}
@@ -146,7 +207,119 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 		"hasSession": sess != nil,
 		"paused":     s.authMgr.IsPaused(),
 		"pinTTL":     s.cfg.PinTTLSeconds,
+		"hasCACert":  len(s.caCertPEM) > 0,
+		"audio":      s.audioEng.RefreshDevices(),
 	})
+}
+
+func (s *Server) handleCACert(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if len(s.caCertPEM) == 0 {
+		http.Error(w, "CA certificate unavailable", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-x509-ca-cert")
+	w.Header().Set("Content-Disposition", `attachment; filename="DeskTap-Root-CA.crt"`)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(s.caCertPEM)
+}
+
+func (s *Server) handleAudioStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	st := s.audioEng.RefreshDevices()
+	if s.onMicChanged != nil {
+		s.onMicChanged(st.MicActive, st.VBCableInstalled)
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) requireAuthHeader(r *http.Request) bool {
+	tok := strings.TrimPrefix(strings.TrimSpace(r.Header.Get("Authorization")), "Bearer ")
+	if tok == "" {
+		return false
+	}
+	clientIP := netinfo.ExtractClientIP(r.RemoteAddr)
+	_, ok := s.authMgr.ValidateToken(tok, clientIP)
+	return ok
+}
+
+func (s *Server) handleAudioDevice(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAuthHeader(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "authentication required"})
+		return
+	}
+	var body struct {
+		Device string `json:"device"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
+		return
+	}
+	if err := s.audioEng.SelectDevice(body.Device); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	st := s.audioEng.Status()
+	s.BroadcastAudioStatus()
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleInstallVBCable(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAuthHeader(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "authentication required"})
+		return
+	}
+	if s.onInstallVBCable == nil {
+		writeJSON(w, http.StatusNotImplemented, map[string]any{"error": "VB-CABLE installer unavailable on this host"})
+		return
+	}
+	cur := s.audioEng.RefreshDevices()
+	if cur.VBCableInstalled {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "audio": cur})
+		return
+	}
+	if cur.VBCableInstalling {
+		writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "installing": true, "audio": cur})
+		return
+	}
+
+	s.audioEng.SetInstalling(true, "")
+	s.BroadcastAudioStatus()
+
+	go func() {
+		err := s.onInstallVBCable()
+		// Poll briefly for Windows to register the new audio endpoint
+		for i := 0; i < 6; i++ {
+			st := s.audioEng.RefreshDevices()
+			if st.VBCableInstalled {
+				break
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+		errMsg := ""
+		if err != nil {
+			errMsg = err.Error()
+		}
+		s.audioEng.SetInstalling(false, errMsg)
+		s.audioEng.RefreshDevices()
+		s.BroadcastAudioStatus()
+	}()
+
+	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "installing": true, "audio": s.audioEng.Status()})
 }
 
 func (s *Server) handleSessionRequest(w http.ResponseWriter, r *http.Request) {
@@ -195,13 +368,13 @@ func (s *Server) handleSessionVerify(w http.ResponseWriter, r *http.Request) {
 		s.writeAuthError(w, err)
 		return
 	}
-	// Disconnect any prior WS client cleanly when a new session takes over
 	s.KickActiveSession("replaced")
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"token":    sess.Token,
 		"hostName": s.hostName,
 		"paused":   s.authMgr.IsPaused(),
+		"audio":    s.audioEng.RefreshDevices(),
 	})
 }
 
@@ -246,12 +419,12 @@ func (s *Server) writeAuthError(w http.ResponseWriter, err error) {
 }
 
 var wsUpgrader = websocket.Upgrader{
-	ReadBufferSize:  4096,
-	WriteBufferSize: 4096,
+	ReadBufferSize:  16384,
+	WriteBufferSize: 8192,
 	CheckOrigin: func(r *http.Request) bool {
 		origin := r.Header.Get("Origin")
 		if origin == "" {
-			return true // non-browser native/test clients
+			return true
 		}
 		u, err := url.Parse(origin)
 		if err != nil {
@@ -262,15 +435,16 @@ var wsUpgrader = websocket.Upgrader{
 }
 
 type wsMessage struct {
-	Type      string   `json:"type"`
-	Token     string   `json:"token,omitempty"`
-	DX        float64  `json:"dx,omitempty"`
-	DY        float64  `json:"dy,omitempty"`
-	Button    string   `json:"button,omitempty"`
-	Down      *bool    `json:"down,omitempty"`
-	Text      string   `json:"text,omitempty"`
-	Key       string   `json:"key,omitempty"`
-	Modifiers []string `json:"modifiers,omitempty"`
+	Type       string   `json:"type"`
+	Token      string   `json:"token,omitempty"`
+	DX         float64  `json:"dx,omitempty"`
+	DY         float64  `json:"dy,omitempty"`
+	Button     string   `json:"button,omitempty"`
+	Down       *bool    `json:"down,omitempty"`
+	Text       string   `json:"text,omitempty"`
+	Key        string   `json:"key,omitempty"`
+	Modifiers  []string `json:"modifiers,omitempty"`
+	SampleRate int      `json:"sampleRate,omitempty"`
 }
 
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
@@ -278,12 +452,11 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	conn.SetReadLimit(16 * 1024)
+	conn.SetReadLimit(64 * 1024)
 	defer conn.Close()
 
 	clientIP := netinfo.ExtractClientIP(r.RemoteAddr)
 
-	// Require auth frame within 3 seconds (keeps token out of URLs)
 	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 	var authMsg wsMessage
 	if err := conn.ReadJSON(&authMsg); err != nil || authMsg.Type != "auth" {
@@ -303,6 +476,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	s.activeWS = cl
 	s.wsMu.Unlock()
 	if prev != nil {
+		s.stopMic()
 		_ = prev.sendJSON(map[string]any{"type": "revoked", "reason": "replaced"})
 		_ = prev.conn.Close()
 	}
@@ -313,6 +487,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			s.activeWS = nil
 		}
 		s.wsMu.Unlock()
+		s.stopMic()
 		s.ctrl.ReleaseAll()
 	}()
 
@@ -320,23 +495,57 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		"type":     "ready",
 		"hostName": s.hostName,
 		"paused":   s.authMgr.IsPaused(),
+		"audio":    s.audioEng.RefreshDevices(),
 	})
 
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
-		var msg wsMessage
-		if err := conn.ReadJSON(&msg); err != nil {
+		msgType, payload, err := conn.ReadMessage()
+		if err != nil {
 			return
 		}
 		if !s.authMgr.TouchActivity(cl.token) {
 			_ = cl.sendJSON(map[string]any{"type": "revoked", "reason": "expired"})
 			return
 		}
+
+		if msgType == websocket.BinaryMessage {
+			if !s.authMgr.IsPaused() && s.audioEng.IsActive() {
+				_ = s.audioEng.WritePCM(payload)
+			}
+			continue
+		}
+
+		var msg wsMessage
+		if err := json.Unmarshal(payload, &msg); err != nil {
+			continue
+		}
 		if msg.Type == "ping" {
 			_ = cl.sendJSON(map[string]any{"type": "pong"})
 			continue
 		}
+		if msg.Type == "mic_stop" {
+			s.stopMic()
+			_ = cl.sendJSON(map[string]any{"type": "audio_status", "audio": s.audioEng.Status()})
+			continue
+		}
 		if s.authMgr.IsPaused() {
+			continue
+		}
+		if msg.Type == "mic_start" {
+			sr := msg.SampleRate
+			if sr <= 0 {
+				sr = 48000
+			}
+			if err := s.audioEng.Start(sr); err != nil {
+				_ = cl.sendJSON(map[string]any{"type": "mic_error", "error": err.Error(), "audio": s.audioEng.Status()})
+			} else {
+				st := s.audioEng.Status()
+				if s.onMicChanged != nil {
+					s.onMicChanged(true, st.VBCableInstalled)
+				}
+				_ = cl.sendJSON(map[string]any{"type": "audio_status", "audio": st})
+			}
 			continue
 		}
 		s.dispatchInput(msg)

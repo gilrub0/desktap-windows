@@ -11,6 +11,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"desktap/internal/audio"
 	"desktap/internal/auth"
 	"desktap/internal/config"
 	"desktap/internal/input"
@@ -28,7 +29,11 @@ func TestFullPairingAndWebSocketDispatch(t *testing.T) {
 		},
 	})
 	mock := &input.MockController{}
-	srv := New(cfg, mgr, mock, web.FS())
+	mockAudio := audio.NewMockEngine(true)
+	srv := New(cfg, mgr, mock, web.FS(), Options{
+		Audio:     mockAudio,
+		CACertPEM: []byte("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n"),
+	})
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
@@ -132,6 +137,35 @@ func TestFullPairingAndWebSocketDispatch(t *testing.T) {
 	if err := conn.ReadJSON(&pong); err != nil || pong["type"] != "pong" {
 		t.Fatalf("expected pong, got %v err=%v", pong, err)
 	}
+
+	// 7. Test Mic streaming: mic_start + binary PCM frame + mic_stop
+	if err := conn.WriteJSON(map[string]any{"type": "mic_start", "sampleRate": 48000}); err != nil {
+		t.Fatalf("mic_start failed: %v", err)
+	}
+	var audioResp map[string]any
+	if err := conn.ReadJSON(&audioResp); err != nil || audioResp["type"] != "audio_status" {
+		t.Fatalf("expected audio_status after mic_start, got %v err=%v", audioResp, err)
+	}
+	pcmFrame := make([]byte, 1920)
+	if err := conn.WriteMessage(websocket.BinaryMessage, pcmFrame); err != nil {
+		t.Fatalf("binary PCM write failed: %v", err)
+	}
+	if err := conn.WriteJSON(map[string]any{"type": "mic_stop"}); err != nil {
+		t.Fatalf("mic_stop failed: %v", err)
+	}
+	if err := conn.ReadJSON(&audioResp); err != nil || audioResp["type"] != "audio_status" {
+		t.Fatalf("expected audio_status after mic_stop, got %v err=%v", audioResp, err)
+	}
+	if mockAudio.SampleRate != 48000 || mockAudio.BytesWritten != 1920 || mockAudio.StopCount < 1 {
+		t.Fatalf("unexpected mockAudio state: sr=%d bytes=%d stops=%d", mockAudio.SampleRate, mockAudio.BytesWritten, mockAudio.StopCount)
+	}
+
+	// 8. Verify /api/ca.crt download
+	caResp, err := http.Get(ts.URL + "/api/ca.crt")
+	if err != nil || caResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/ca.crt failed: err=%v status=%v", err, caResp)
+	}
+	caResp.Body.Close()
 
 	// Close WS and verify ReleaseAll is invoked automatically
 	_ = conn.Close()

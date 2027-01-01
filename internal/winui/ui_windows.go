@@ -73,13 +73,15 @@ const (
 	cfUnicodeText  = 13
 	gmemMoveable   = 0x0002
 
-	menuCopyURL    = 1001
-	menuShowQR     = 1002
-	menuDisconnect = 1003
-	menuPause      = 1004
-	menuInstall    = 1006
-	menuUninstall  = 1007
-	menuExit       = 1005
+	menuCopyURL        = 1001
+	menuShowQR         = 1002
+	menuDisconnect     = 1003
+	menuPause          = 1004
+	menuMuteMic        = 1008
+	menuInstallVBCable = 1009
+	menuInstall        = 1006
+	menuUninstall      = 1007
+	menuExit           = 1005
 
 	btnPinDeny   = 2001
 	btnQRCopy    = 2002
@@ -231,14 +233,17 @@ type iconInfo struct {
 
 // Actions connects native Win32 UI commands back to DeskTap's auth & server layer.
 type Actions struct {
-	Port          int
-	IsInstalled   bool
-	OnDenyPIN     func()
-	OnDisconnect  func()
-	OnTogglePause func() bool
-	OnInstall     func()
-	OnUninstall   func()
-	OnExit        func()
+	Port             int
+	IsInstalled      bool
+	VBCableInstalled bool
+	OnDenyPIN        func()
+	OnDisconnect     func()
+	OnTogglePause    func() bool
+	OnMuteMic        func()
+	OnInstallVBCable func()
+	OnInstall        func()
+	OnUninstall      func()
+	OnExit           func()
 }
 
 // App manages the Windows system tray icon, non-focus-stealing PIN popup, and QR code window.
@@ -246,21 +251,24 @@ type App struct {
 	actions    Actions
 	hInstance  uintptr
 	hIcon      uintptr
+	hIconLive  uintptr
 	trayHwnd   uintptr
 	pinHwnd    uintptr
 	qrHwnd     uintptr
 	dpi        int32
 	msgShowQR  uint32
 
-	mu            sync.Mutex
-	queue         []func()
-	activeSession *auth.Session
-	paused        bool
-	currentPIN    *auth.PendingChallenge
-	lanAddrs      []netinfo.InterfaceAddr
-	selectedIPIdx int
-	qrBitmap      [][]bool
-	copiedNotice  bool
+	mu               sync.Mutex
+	queue            []func()
+	activeSession    *auth.Session
+	paused           bool
+	micLive          bool
+	vbCableInstalled bool
+	currentPIN       *auth.PendingChallenge
+	lanAddrs         []netinfo.InterfaceAddr
+	selectedIPIdx    int
+	qrBitmap         [][]bool
+	copiedNotice     bool
 
 	pinDenyRect  rect
 	qrCopyRect   rect
@@ -292,8 +300,9 @@ func AcquireSingleInstance() (uintptr, bool) {
 // New creates a new native Windows UI App instance.
 func New(actions Actions) *App {
 	return &App{
-		actions: actions,
-		dpi:     96,
+		actions:          actions,
+		dpi:              96,
+		vbCableInstalled: actions.VBCableInstalled,
 	}
 }
 
@@ -319,10 +328,14 @@ func (a *App) Run(showQROnStart bool) error {
 
 	hInst, _, _ := procGetModuleHandleW.Call(0)
 	a.hInstance = hInst
-	a.hIcon = createDeskTapIcon()
+	a.hIcon = createDeskTapIcon(false)
+	a.hIconLive = createDeskTapIcon(true)
 	defer func() {
 		if a.hIcon != 0 {
 			procDestroyIcon.Call(a.hIcon)
+		}
+		if a.hIconLive != 0 {
+			procDestroyIcon.Call(a.hIconLive)
 		}
 	}()
 
@@ -412,7 +425,18 @@ func (a *App) UpdatePaused(paused bool) {
 		a.mu.Lock()
 		a.paused = paused
 		a.mu.Unlock()
-		a.updateTrayTooltip()
+		a.updateTrayIconAndTooltip()
+	})
+}
+
+// UpdateMicState updates the tray icon (red LIVE dot) and tooltip when phone mic audio streams.
+func (a *App) UpdateMicState(live bool, vbInstalled bool) {
+	a.Dispatch(func() {
+		a.mu.Lock()
+		a.micLive = live
+		a.vbCableInstalled = vbInstalled
+		a.mu.Unlock()
+		a.updateTrayIconAndTooltip()
 	})
 }
 
@@ -499,14 +523,27 @@ func (a *App) addTrayIcon() {
 }
 
 func (a *App) updateTrayTooltip() {
+	a.updateTrayIconAndTooltip()
+}
+
+func (a *App) updateTrayIconAndTooltip() {
 	if a.trayHwnd == 0 {
 		return
+	}
+	a.mu.Lock()
+	live := a.micLive
+	a.mu.Unlock()
+
+	icon := a.hIcon
+	if live && a.hIconLive != 0 {
+		icon = a.hIconLive
 	}
 	var nid notifyIconDataW
 	nid.cbSize = uint32(unsafe.Sizeof(nid))
 	nid.hWnd = a.trayHwnd
 	nid.uID = 1
-	nid.uFlags = nifTip
+	nid.uFlags = nifTip | nifIcon
+	nid.hIcon = icon
 	setUTF16Fixed(nid.szTip[:], a.buildTooltip())
 	procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
 }
@@ -526,10 +563,14 @@ func (a *App) buildTooltip() string {
 	a.mu.Lock()
 	sess := a.activeSession
 	paused := a.paused
+	live := a.micLive
 	a.mu.Unlock()
 
 	if paused {
 		return "DeskTap — Input Paused"
+	}
+	if sess != nil && live {
+		return fmt.Sprintf("DeskTap — Mic LIVE (%s)", sess.DeviceName)
 	}
 	if sess != nil {
 		return fmt.Sprintf("DeskTap — Connected: %s (%s)", sess.DeviceName, sess.ClientIP)
@@ -561,7 +602,7 @@ func (a *App) currentAddr() netinfo.InterfaceAddr {
 
 func (a *App) currentURL() string {
 	addr := a.currentAddr()
-	return fmt.Sprintf("http://%s:%d", addr.IP, a.actions.Port)
+	return fmt.Sprintf("https://%s:%d", addr.IP, a.actions.Port)
 }
 
 func (a *App) showTrayMenu() {
@@ -585,10 +626,18 @@ func (a *App) showTrayMenu() {
 	a.mu.Lock()
 	sess := a.activeSession
 	paused := a.paused
+	live := a.micLive
+	vbReady := a.vbCableInstalled
 	a.mu.Unlock()
 
 	if sess != nil {
 		appendItem(mfString|mfGrayed, 0, fmt.Sprintf("Connected: %s (%s)", sess.DeviceName, sess.ClientIP))
+		if live {
+			appendItem(mfString|mfGrayed, 0, "Microphone: LIVE")
+			if a.actions.OnMuteMic != nil {
+				appendItem(mfString, menuMuteMic, "Mute Remote Mic")
+			}
+		}
 		appendItem(mfString, menuDisconnect, "Disconnect Active Session")
 	} else {
 		appendItem(mfString|mfGrayed, 0, "Status: Idle (Waiting for PIN)")
@@ -600,6 +649,11 @@ func (a *App) showTrayMenu() {
 	}
 	appendItem(pauseFlags, menuPause, "Pause Remote Input")
 	procAppendMenuW.Call(menu, mfSeparator, 0, 0)
+	if vbReady {
+		appendItem(mfString|mfGrayed, 0, "Phone Mic: Ready (VB-CABLE)")
+	} else if a.actions.OnInstallVBCable != nil {
+		appendItem(mfString, menuInstallVBCable, "Install Virtual Mic Driver (VB-CABLE)...")
+	}
 	if a.actions.IsInstalled {
 		if a.actions.OnUninstall != nil {
 			appendItem(mfString, menuUninstall, "Uninstall DeskTap...")
@@ -746,6 +800,14 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		case menuPause:
 			if app.actions.OnTogglePause != nil {
 				go app.actions.OnTogglePause()
+			}
+		case menuMuteMic:
+			if app.actions.OnMuteMic != nil {
+				go app.actions.OnMuteMic()
+			}
+		case menuInstallVBCable:
+			if app.actions.OnInstallVBCable != nil {
+				go app.actions.OnInstallVBCable()
 			}
 		case menuInstall:
 			if app.actions.OnInstall != nil {
@@ -945,7 +1007,7 @@ func (a *App) paintQRWindow(hwnd uintptr) {
 
 	pad := a.scale(20)
 	drawLabel(hdc, rect{pad, a.scale(14), rc.Right - pad, a.scale(42)}, "Connect Your Phone to DeskTap", a.scale(18), 700, rgb(248, 250, 252), dtCenter|dtSingleLine|dtVCenter)
-	drawLabel(hdc, rect{pad, a.scale(42), rc.Right - pad, a.scale(62)}, "Scan with your phone camera on the same Wi-Fi", a.scale(13), 400, rgb(148, 163, 184), dtCenter|dtSingleLine|dtVCenter)
+	drawLabel(hdc, rect{pad, a.scale(42), rc.Right - pad, a.scale(62)}, "Scan on the same Wi-Fi · HTTPS (accept local cert once)", a.scale(12), 400, rgb(148, 163, 184), dtCenter|dtSingleLine|dtVCenter)
 
 	// Draw crisp QR bitmap on a bright white square
 	a.mu.Lock()
@@ -1105,8 +1167,8 @@ func copyTextToClipboard(hwnd uintptr, text string) {
 	procCloseClipboard.Call()
 }
 
-// createDeskTapIcon draws a clean 32x32 ARGB DeskTap icon (dark navy rounded badge + glowing cyan trackpad & key motif).
-func createDeskTapIcon() uintptr {
+// createDeskTapIcon draws a clean 32x32 ARGB DeskTap icon (optional bright red dot when phone mic is LIVE).
+func createDeskTapIcon(micLive bool) uintptr {
 	const size = 32
 	var bih bitmapInfoHeader
 	bih.biSize = uint32(unsafe.Sizeof(bih))
@@ -1181,6 +1243,20 @@ func createDeskTapIcon() uintptr {
 		}
 		for x := 17; x <= 25; x++ {
 			pixels[y*size+x] = argb(255, 14, 165, 233)
+		}
+	}
+
+	// Red recording/LIVE badge in top-right corner when phone mic is actively streaming
+	if micLive {
+		for y := 1; y <= 13; y++ {
+			for x := 18; x <= 30; x++ {
+				d2 := (x-24)*(x-24) + (y-7)*(y-7)
+				if d2 <= 25 {
+					pixels[y*size+x] = argb(255, 239, 68, 68)
+				} else if d2 <= 36 {
+					pixels[y*size+x] = argb(255, 255, 255, 255)
+				}
+			}
 		}
 	}
 

@@ -10,6 +10,11 @@
     naturalScroll: true,
     tapToClick: true,
     theme: 'system',
+    micGain: 1.0,
+    micNoiseSuppression: true,
+    micEchoCancellation: true,
+    micAutoGain: true,
+    micMode: 'toggle', // 'toggle' | 'ptt'
   };
 
   let settings = loadSettings();
@@ -36,6 +41,21 @@
     pendingScrollX: 0,
     pendingScrollY: 0,
     rafScheduled: false,
+    audioStatus: {
+      vbcableInstalled: false,
+      vbcableInstalling: false,
+      selectedDevice: '',
+      devices: [],
+      micActive: false,
+      lastError: '',
+    },
+    micStreaming: false,
+    micStarting: false,
+    micCtx: null,
+    micStream: null,
+    micNode: null,
+    micSource: null,
+    micWorkletURL: null,
   };
 
   // DOM References
@@ -86,6 +106,26 @@
   const optNaturalScroll = $('opt-natural-scroll');
   const optTapClick = $('opt-tap-click');
   const optTheme = $('opt-theme');
+
+  const tabMic = $('tab-mic');
+  const micModeToggle = $('mic-mode-toggle');
+  const micModePtt = $('mic-mode-ptt');
+  const micStatePill = $('mic-state-pill');
+  const micMainBtn = $('mic-main-btn');
+  const micOrbLabel = $('mic-orb-label');
+  const micVuFill = $('mic-vu-fill');
+  const micHint = $('mic-hint');
+  const micError = $('mic-error');
+  const optMicGain = $('opt-mic-gain');
+  const optMicGainVal = $('opt-mic-gain-val');
+  const optMicNs = $('opt-mic-ns');
+  const optMicEc = $('opt-mic-ec');
+  const optMicAgc = $('opt-mic-agc');
+  const optAudioDevice = $('opt-audio-device');
+  const vbcableBadge = $('vbcable-badge');
+  const vbcableDesc = $('vbcable-desc');
+  const installVbcableBtn = $('install-vbcable-btn');
+  const recheckVbcableBtn = $('recheck-vbcable-btn');
 
   function loadSettings() {
     try {
@@ -169,6 +209,7 @@
       state.hostName = data.hostName || 'Windows PC';
       hostBadge.textContent = `Host: ${state.hostName}`;
       pcNameEl.textContent = state.hostName;
+      if (data.audio) applyAudioStatus(data.audio);
       return true;
     } catch (_) {
       hostBadge.textContent = 'Unable to reach DeskTap host';
@@ -272,6 +313,7 @@
       state.challengeId = null;
       state.token = data.token;
       state.paused = !!data.paused;
+      if (data.audio) applyAudioStatus(data.audio);
       if (data.hostName) {
         state.hostName = data.hostName;
         pcNameEl.textContent = state.hostName;
@@ -292,6 +334,7 @@
   }
 
   function returnToLockView(message = '') {
+    stopMic(false);
     closeWebSocket(true);
     state.token = null;
     state.dragLocked = false;
@@ -383,11 +426,24 @@
       if (msg.type === 'ready') {
         state.wsReady = true;
         if (msg.hostName) pcNameEl.textContent = msg.hostName;
+        if (msg.audio) applyAudioStatus(msg.audio);
         setPausedUI(!!msg.paused);
         setConnUI(state.paused ? 'warn' : '', state.paused ? 'Paused on PC' : 'Connected');
         state.pingTimer = setInterval(() => sendRaw({ type: 'ping' }), 25000);
+      } else if (msg.type === 'audio_status' && msg.audio) {
+        applyAudioStatus(msg.audio);
+        if (!msg.audio.micActive && state.micStreaming) {
+          stopMic(false);
+        }
+      } else if (msg.type === 'mic_error') {
+        if (msg.audio) applyAudioStatus(msg.audio);
+        stopMic(false);
+        showMicError(msg.error || 'PC could not start virtual microphone.');
       } else if (msg.type === 'pause') {
         setPausedUI(!!msg.paused);
+        if (msg.paused && state.micStreaming) {
+          stopMic(false);
+        }
       } else if (msg.type === 'revoked') {
         const reasonMap = {
           replaced: 'Another device took over control.',
@@ -403,6 +459,9 @@
 
     ws.onclose = () => {
       state.wsReady = false;
+      if (state.micStreaming) {
+        stopMic(false);
+      }
       if (state.pingTimer) {
         clearInterval(state.pingTimer);
         state.pingTimer = null;
@@ -458,9 +517,13 @@
     trackpad: $('panel-trackpad'),
     keyboard: $('panel-keyboard'),
     keys: $('panel-keys'),
+    mic: $('panel-mic'),
   };
 
   function setMode(mode) {
+    if (mode === 'mic' && !state.audioStatus.vbcableInstalled) {
+      return;
+    }
     state.mode = mode;
     document.querySelectorAll('.tab-btn').forEach((btn) => {
       const active = btn.dataset.mode === mode;
@@ -945,6 +1008,356 @@
     });
   }
 
+  // ---------- Phone Microphone Passthrough ----------
+  function showMicError(msg) {
+    if (!msg) {
+      micError.textContent = '';
+      micError.hidden = true;
+      return;
+    }
+    micError.textContent = msg;
+    micError.hidden = false;
+  }
+
+  function applyAudioStatus(st) {
+    if (!st) return;
+    state.audioStatus = { ...state.audioStatus, ...st };
+    const installed = !!state.audioStatus.vbcableInstalled;
+    const installing = !!state.audioStatus.vbcableInstalling;
+
+    // Keep Mic tab disabled until VB-CABLE is installed on the PC
+    tabMic.disabled = !installed;
+    tabMic.title = installed
+      ? 'Use phone microphone on PC'
+      : 'Install VB-CABLE in Settings to enable Phone Mic';
+    if (!installed && state.mode === 'mic') {
+      setMode('trackpad');
+    }
+
+    // Settings driver status card
+    if (installing) {
+      vbcableBadge.textContent = 'Installing…';
+      vbcableBadge.className = 'driver-badge is-busy';
+      vbcableDesc.textContent = 'Installing VB-Audio Virtual Cable on your PC (approve UAC/driver prompt on PC if shown)…';
+      installVbcableBtn.hidden = false;
+      installVbcableBtn.disabled = true;
+      installVbcableBtn.textContent = 'Installing on PC…';
+    } else if (installed) {
+      vbcableBadge.textContent = 'Ready';
+      vbcableBadge.className = 'driver-badge is-ready';
+      vbcableDesc.textContent = `Detected "${state.audioStatus.vbcableDevice || 'CABLE Input'}". Select "CABLE Output" as your Microphone in Windows, Discord, Zoom, or OBS.`;
+      installVbcableBtn.hidden = true;
+    } else {
+      vbcableBadge.textContent = 'Not Installed';
+      vbcableBadge.className = 'driver-badge';
+      vbcableDesc.textContent = state.audioStatus.lastError
+        ? `Last install attempt failed: ${state.audioStatus.lastError}`
+        : 'Install VB-Audio Virtual Cable on your PC to enable Phone Microphone passthrough.';
+      installVbcableBtn.hidden = false;
+      installVbcableBtn.disabled = false;
+      installVbcableBtn.textContent = 'Install VB-CABLE on PC';
+    }
+
+    // Populate audio output target dropdown
+    const devices = Array.isArray(state.audioStatus.devices) ? state.audioStatus.devices : [];
+    const curVal = state.audioStatus.selectedDevice || '';
+    optAudioDevice.innerHTML = '';
+    for (const d of devices) {
+      const opt = document.createElement('option');
+      opt.value = d.name;
+      opt.textContent = d.isVBCable ? `${d.name} (Virtual Mic)` : d.name;
+      if (d.name === curVal) opt.selected = true;
+      optAudioDevice.appendChild(opt);
+    }
+    if (curVal) {
+      micHint.textContent = `Routing audio to: ${curVal}`;
+    }
+  }
+
+  function updateMicUI() {
+    const live = state.micStreaming;
+    const isPtt = settings.micMode === 'ptt';
+    micMainBtn.classList.toggle('is-live', live);
+    micMainBtn.setAttribute('aria-pressed', String(live));
+    tabMic.classList.toggle('is-live-tab', live);
+    micStatePill.classList.toggle('is-live', live);
+    micStatePill.textContent = live ? 'LIVE' : 'Muted';
+    if (live) {
+      micOrbLabel.textContent = isPtt ? 'Speaking…' : 'Tap to Mute';
+    } else {
+      micOrbLabel.textContent = isPtt ? 'Hold to Talk' : 'Tap to Speak';
+    }
+    if (!live) {
+      micVuFill.style.inlineSize = '0%';
+    }
+  }
+
+  function sendPCMChunk(floatSamples) {
+    if (!state.micStreaming || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+    const gain = settings.micGain || 1.0;
+    const out = new Int16Array(floatSamples.length);
+    let sumSq = 0;
+    for (let i = 0; i < floatSamples.length; i++) {
+      let s = floatSamples[i] * gain;
+      if (s > 1) s = 1;
+      else if (s < -1) s = -1;
+      sumSq += s * s;
+      out[i] = s < 0 ? (s * 0x8000) | 0 : (s * 0x7fff) | 0;
+    }
+    const rms = Math.sqrt(sumSq / floatSamples.length);
+    const pct = Math.min(100, Math.round(rms * 260));
+    micVuFill.style.inlineSize = `${pct}%`;
+
+    // Guard against backpressure buildup on flaky Wi-Fi
+    if (state.ws.bufferedAmount < 32768) {
+      state.ws.send(out.buffer);
+    }
+  }
+
+  async function startMic() {
+    if (state.micStreaming || state.micStarting) return;
+    if (!state.audioStatus.vbcableInstalled) {
+      showMicError('Install VB-CABLE in Settings first.');
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      showMicError('Microphone access requires HTTPS. Make sure you opened DeskTap via https://.');
+      return;
+    }
+    showMicError('');
+    state.micStarting = true;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          noiseSuppression: !!settings.micNoiseSuppression,
+          echoCancellation: !!settings.micEchoCancellation,
+          autoGainControl: !!settings.micAutoGain,
+        },
+        video: false,
+      });
+
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      const ctx = new AudioCtx({ sampleRate: 48000, latencyHint: 'interactive' });
+      if (ctx.state === 'suspended') {
+        await ctx.resume();
+      }
+      const source = ctx.createMediaStreamSource(stream);
+
+      let node = null;
+      let workletURL = null;
+      if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+        const workletCode = `
+          class DeskTapMicProcessor extends AudioWorkletProcessor {
+            constructor() {
+              super();
+              this._buf = new Float32Array(960);
+              this._off = 0;
+            }
+            process(inputs) {
+              const input = inputs[0];
+              if (!input || !input[0]) return true;
+              const ch = input[0];
+              let i = 0;
+              while (i < ch.length) {
+                const take = Math.min(ch.length - i, this._buf.length - this._off);
+                this._buf.set(ch.subarray(i, i + take), this._off);
+                this._off += take;
+                i += take;
+                if (this._off >= this._buf.length) {
+                  this.port.postMessage(this._buf.slice(0));
+                  this._off = 0;
+                }
+              }
+              return true;
+            }
+          }
+          registerProcessor('desktap-mic-processor', DeskTapMicProcessor);
+        `;
+        workletURL = URL.createObjectURL(new Blob([workletCode], { type: 'application/javascript' }));
+        await ctx.audioWorklet.addModule(workletURL);
+        node = new AudioWorkletNode(ctx, 'desktap-mic-processor');
+        node.port.onmessage = (ev) => sendPCMChunk(ev.data);
+        source.connect(node);
+        // Connect silently to destination so mobile browsers keep the worklet clock alive
+        const silentGain = ctx.createGain();
+        silentGain.gain.value = 0;
+        node.connect(silentGain);
+        silentGain.connect(ctx.destination);
+      } else {
+        // Fallback for older mobile browsers without AudioWorklet
+        const sp = ctx.createScriptProcessor(1024, 1, 1);
+        sp.onaudioprocess = (ev) => sendPCMChunk(ev.inputBuffer.getChannelData(0));
+        source.connect(sp);
+        sp.connect(ctx.destination);
+        node = sp;
+      }
+
+      state.micCtx = ctx;
+      state.micStream = stream;
+      state.micNode = node;
+      state.micSource = source;
+      state.micWorkletURL = workletURL;
+      state.micStreaming = true;
+      sendRaw({ type: 'mic_start', sampleRate: Math.round(ctx.sampleRate) });
+      updateMicUI();
+    } catch (err) {
+      stopMic(false);
+      showMicError(err && err.message ? `Microphone error: ${err.message}` : 'Microphone permission denied.');
+    } finally {
+      state.micStarting = false;
+    }
+  }
+
+  function stopMic(notifyServer = true) {
+    const wasStreaming = state.micStreaming;
+    state.micStreaming = false;
+    if (state.micNode) {
+      try { state.micNode.disconnect(); } catch (_) {}
+      state.micNode = null;
+    }
+    if (state.micSource) {
+      try { state.micSource.disconnect(); } catch (_) {}
+      state.micSource = null;
+    }
+    if (state.micStream) {
+      try { state.micStream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+      state.micStream = null;
+    }
+    if (state.micCtx) {
+      try { state.micCtx.close(); } catch (_) {}
+      state.micCtx = null;
+    }
+    if (state.micWorkletURL) {
+      try { URL.revokeObjectURL(state.micWorkletURL); } catch (_) {}
+      state.micWorkletURL = null;
+    }
+    if (notifyServer && wasStreaming) {
+      sendRaw({ type: 'mic_stop' });
+    }
+    updateMicUI();
+  }
+
+  function initMicUI() {
+    const applyMicMode = (mode) => {
+      settings.micMode = mode;
+      saveSettings();
+      const isPtt = mode === 'ptt';
+      micModeToggle.classList.toggle('is-active', !isPtt);
+      micModeToggle.setAttribute('aria-pressed', String(!isPtt));
+      micModePtt.classList.toggle('is-active', isPtt);
+      micModePtt.setAttribute('aria-pressed', String(isPtt));
+      if (state.micStreaming) stopMic(true);
+      updateMicUI();
+    };
+    micModeToggle.addEventListener('click', () => applyMicMode('toggle'));
+    micModePtt.addEventListener('click', () => applyMicMode('ptt'));
+
+    // Toggle vs Push-to-Talk interactions on the big mic orb
+    let pttActive = false;
+    micMainBtn.addEventListener('pointerdown', (e) => {
+      if (settings.micMode !== 'ptt') return;
+      e.preventDefault();
+      pttActive = true;
+      try { micMainBtn.setPointerCapture(e.pointerId); } catch (_) {}
+      startMic();
+    });
+    const endPtt = () => {
+      if (!pttActive) return;
+      pttActive = false;
+      stopMic(true);
+    };
+    micMainBtn.addEventListener('pointerup', endPtt);
+    micMainBtn.addEventListener('pointercancel', endPtt);
+    micMainBtn.addEventListener('click', () => {
+      if (settings.micMode !== 'toggle') return;
+      if (state.micStreaming) {
+        stopMic(true);
+      } else {
+        startMic();
+      }
+    });
+
+    // Audio controls
+    optMicGain.value = String(settings.micGain);
+    optMicGainVal.textContent = `${settings.micGain.toFixed(1)}x`;
+    optMicNs.checked = !!settings.micNoiseSuppression;
+    optMicEc.checked = !!settings.micEchoCancellation;
+    optMicAgc.checked = !!settings.micAutoGain;
+
+    optMicGain.addEventListener('input', () => {
+      settings.micGain = parseFloat(optMicGain.value);
+      optMicGainVal.textContent = `${settings.micGain.toFixed(1)}x`;
+      saveSettings();
+    });
+
+    const restartIfStreaming = () => {
+      if (state.micStreaming && settings.micMode === 'toggle') {
+        stopMic(true);
+        setTimeout(() => startMic(), 120);
+      }
+    };
+    optMicNs.addEventListener('change', () => {
+      settings.micNoiseSuppression = optMicNs.checked;
+      saveSettings();
+      restartIfStreaming();
+    });
+    optMicEc.addEventListener('change', () => {
+      settings.micEchoCancellation = optMicEc.checked;
+      saveSettings();
+      restartIfStreaming();
+    });
+    optMicAgc.addEventListener('change', () => {
+      settings.micAutoGain = optMicAgc.checked;
+      saveSettings();
+      restartIfStreaming();
+    });
+
+    optAudioDevice.addEventListener('change', async () => {
+      if (!state.token) return;
+      try {
+        const res = await fetch('/api/audio/device', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${state.token}`,
+          },
+          body: JSON.stringify({ device: optAudioDevice.value }),
+        });
+        if (res.ok) {
+          applyAudioStatus(await res.json());
+        }
+      } catch (_) {}
+    });
+
+    // Settings VB-CABLE install & re-check buttons
+    installVbcableBtn.addEventListener('click', async () => {
+      if (!state.token) return;
+      installVbcableBtn.disabled = true;
+      installVbcableBtn.textContent = 'Starting installer on PC…';
+      try {
+        const res = await fetch('/api/audio/install-vbcable', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${state.token}` },
+        });
+        const data = await res.json();
+        if (data && data.audio) applyAudioStatus(data.audio);
+      } catch (_) {
+        installVbcableBtn.disabled = false;
+        installVbcableBtn.textContent = 'Install VB-CABLE on PC';
+      }
+    });
+
+    recheckVbcableBtn.addEventListener('click', async () => {
+      try {
+        const res = await fetch('/api/audio/status', { cache: 'no-store' });
+        if (res.ok) applyAudioStatus(await res.json());
+      } catch (_) {}
+    });
+
+    applyMicMode(settings.micMode || 'toggle');
+  }
+
   // ---------- Form Wiring & Boot ----------
   pinForm.addEventListener('submit', (e) => {
     e.preventDefault();
@@ -962,10 +1375,13 @@
   requestPinBtn.addEventListener('click', requestPIN);
   lockBtn.addEventListener('click', lockAndDisconnect);
 
-  // Release keys if phone switches apps or locks screen
+  // Release keys & stop PTT if phone switches apps or locks screen
   document.addEventListener('visibilitychange', () => {
     if (document.hidden && state.wsReady) {
       sendRaw({ type: 'release_all' });
+      if (state.micStreaming && settings.micMode === 'ptt') {
+        stopMic(true);
+      }
     }
   });
 
@@ -973,6 +1389,7 @@
   initSettingsUI();
   initTrackpad();
   initKeyboard();
+  initMicUI();
   fetchInfo().then((ok) => {
     if (ok) {
       requestPIN();

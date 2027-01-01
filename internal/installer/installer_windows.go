@@ -62,10 +62,11 @@ const (
 
 // Options holds target installation details passed across UAC elevation.
 type Options struct {
-	Port       int
-	TargetDir  string
-	TargetUser string
-	NoLaunch   bool
+	Port           int
+	TargetDir      string
+	TargetUser     string
+	NoLaunch       bool
+	InstallVBCable bool
 }
 
 // DefaultOptions resolves the current user's AppData\Local\DeskTap and DOMAIN\User.
@@ -225,6 +226,9 @@ func BuildInstallArgs(opts Options) []string {
 	if opts.NoLaunch {
 		args = append(args, "--no-launch")
 	}
+	if opts.InstallVBCable {
+		args = append(args, "--with-vbcable")
+	}
 	return args
 }
 
@@ -281,6 +285,12 @@ func Install(opts Options) (elevatedRelaunch bool, err error) {
 	psScript := buildInstallPowerShell(targetExe, opts.TargetDir, opts.TargetUser, opts.Port, !opts.NoLaunch)
 	if out, err := runHiddenPowerShell(psScript); err != nil {
 		return false, fmt.Errorf("service registration failed: %w\n%s", err, strings.TrimSpace(out))
+	}
+
+	if opts.InstallVBCable {
+		if vbErr := InstallVBCable(); vbErr != nil {
+			ShowError("VB-Audio Virtual Cable", fmt.Sprintf("DeskTap was installed, but installing VB-CABLE failed:\n%v\n\nYou can install it later from DeskTap Settings or the System Tray menu.", vbErr))
+		}
 	}
 
 	if !opts.NoLaunch {

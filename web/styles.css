@@ -785,3 +785,139 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   display: flex;
   justify-content: flex-end;
 }
+
+.settings-divider {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 0.25rem 0;
+}
+
+.driver-badge {
+  font-size: 0.78rem;
+  font-weight: 700;
+  padding: 0.2rem 0.55rem;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+.driver-badge.is-ready {
+  background: color-mix(in srgb, var(--ok) 20%, transparent);
+  color: var(--ok);
+}
+
+.driver-badge.is-busy {
+  background: color-mix(in srgb, var(--warn) 22%, transparent);
+  color: var(--warn);
+}
+
+.driver-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.cert-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+  text-align: center;
+  border: 1px solid var(--border);
+  font-weight: 600;
+}
+
+/* ---------- Phone Microphone Panel ---------- */
+.mic-mode-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.mic-pill {
+  font-size: 0.8rem;
+  font-weight: 700;
+  padding: 0.28rem 0.75rem;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--muted);
+  border: 1px solid var(--border);
+}
+
+.mic-pill.is-live {
+  background: var(--danger);
+  color: #ffffff;
+  border-color: transparent;
+}
+
+.mic-stage {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  padding: 1.5rem 1rem;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1.15rem;
+}
+
+.mic-orb {
+  inline-size: 148px;
+  block-size: 148px;
+  border-radius: 50%;
+  border: 3px solid var(--border);
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  font-size: 0.92rem;
+  touch-action: none;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.2);
+}
+
+.mic-orb.is-live {
+  background: var(--danger);
+  color: #ffffff;
+  border-color: #fecaca;
+  box-shadow: 0 0 0 10px rgba(239, 68, 68, 0.22), 0 12px 30px rgba(239, 68, 68, 0.35);
+}
+
+.vu-wrap {
+  width: min(100%, 320px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.vu-track {
+  width: 100%;
+  block-size: 12px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.vu-fill {
+  block-size: 100%;
+  inline-size: 0%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--ok) 0%, var(--warn) 72%, var(--danger) 100%);
+  transition: inline-size 55ms linear;
+}
+
+.tab-btn.is-live-tab::after {
+  content: "";
+  display: inline-block;
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: 50%;
+  background: var(--danger);
+  margin-inline-start: 0.35rem;
+  vertical-align: middle;
+}

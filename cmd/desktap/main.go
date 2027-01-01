@@ -11,14 +11,17 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
+	"desktap/internal/audio"
 	"desktap/internal/auth"
 	"desktap/internal/config"
 	"desktap/internal/input"
 	"desktap/internal/installer"
 	"desktap/internal/server"
+	"desktap/internal/tlsutil"
 	"desktap/internal/winui"
 	"desktap/web"
 )
@@ -30,6 +33,8 @@ func main() {
 	portableFlag := flag.Bool("portable", false, "Run once without prompting to install autostart service")
 	headlessFlag := flag.Bool("headless", false, "Run without tray icon or native popups (logs PINs to stdout)")
 	installFlag := flag.Bool("install", false, "Install DeskTap autostart service and Private-LAN firewall rule")
+	withVBCableFlag := flag.Bool("with-vbcable", false, "Also install VB-Audio Virtual Cable during --install")
+	installVBCableOnlyFlag := flag.Bool("install-vbcable", false, "Install VB-Audio Virtual Cable driver only")
 	uninstallFlag := flag.Bool("uninstall", false, "Remove DeskTap autostart service, firewall rule, and binary")
 	noLaunchFlag := flag.Bool("no-launch", false, "Do not launch DeskTap after --install")
 	targetDirFlag := flag.String("target-dir", "", "Internal: install target directory passed across UAC")
@@ -45,6 +50,19 @@ func main() {
 		cfg.Port = *portFlag
 	}
 
+	// Standalone VB-CABLE driver installation (invoked from Settings or Tray)
+	if *installVBCableOnlyFlag {
+		relaunched, err := installer.InstallVBCableElevated()
+		if err != nil {
+			installer.ShowError("VB-CABLE Install Failed", err.Error())
+			os.Exit(1)
+		}
+		if !relaunched {
+			installer.ShowInfo("VB-Audio Virtual Cable Installed", "VB-Audio Virtual Cable is installed! Phone microphone passthrough is now available in DeskTap (a reboot may be required if Windows doesn't show CABLE Input yet).")
+		}
+		return
+	}
+
 	// Explicit --install mode
 	if *installFlag {
 		opts := installer.DefaultOptions(cfg.Port)
@@ -55,6 +73,7 @@ func main() {
 			opts.TargetUser = *targetUserFlag
 		}
 		opts.NoLaunch = *noLaunchFlag
+		opts.InstallVBCable = *withVBCableFlag
 		if _, err := installer.Install(opts); err != nil {
 			installer.ShowError("DeskTap Install Failed", err.Error())
 			os.Exit(1)
@@ -88,14 +107,19 @@ func main() {
 		defer syscall.CloseHandle(syscall.Handle(mutexHandle))
 	}
 
+	audioEng := audio.NewWinMMController()
+	initialAudio := audioEng.Status()
+
 	// First-run self-installer experience when a user double-clicks a downloaded desktap.exe
 	isInstalled := installer.IsRunningFromInstallDir() || installer.IsInstalled()
 	autoShowQR := *showQRFlag
 	if !*headlessFlag && !*autostartFlag {
 		if !installer.IsRunningFromInstallDir() && !*portableFlag && !*showQRFlag {
-			switch installer.PromptFirstRun() {
+			res := installer.PromptSetupDialog(initialAudio.VBCableInstalled)
+			switch res.Choice {
 			case installer.ChoiceInstall:
 				opts := installer.DefaultOptions(cfg.Port)
+				opts.InstallVBCable = res.InstallVBCable
 				if _, err := installer.Install(opts); err != nil {
 					installer.ShowError("DeskTap Install Failed", err.Error())
 					os.Exit(1)
@@ -107,9 +131,17 @@ func main() {
 				autoShowQR = true
 			}
 		} else {
-			// Manual double-click of installed desktap.exe (or --portable) opens QR immediately
 			autoShowQR = true
 		}
+	}
+
+	certDir := filepath.Join(config.DataDir(), "certs")
+	tlsBundle, err := tlsutil.LoadOrCreate(certDir)
+	if err != nil {
+		if !*headlessFlag {
+			installer.ShowError("DeskTap TLS Error", fmt.Sprintf("Failed to initialize local HTTPS certificate:\n%v", err))
+		}
+		log.Fatalf("DeskTap TLS init failed: %v", err)
 	}
 
 	ctrl := input.NewWin32Controller()
@@ -163,19 +195,36 @@ func main() {
 	}
 
 	authMgr := auth.NewManager(cfg, callbacks)
-	srv = server.New(cfg, authMgr, ctrl, web.FS())
+	srv = server.New(cfg, authMgr, ctrl, web.FS(), server.Options{
+		Audio:     audioEng,
+		CACertPEM: tlsBundle.CACertPEM,
+		OnMicChanged: func(live bool, vbInstalled bool) {
+			if *headlessFlag {
+				log.Printf("[DeskTap] Mic state changed: live=%v vbInstalled=%v", live, vbInstalled)
+				return
+			}
+			if uiApp != nil {
+				uiApp.UpdateMicState(live, vbInstalled)
+			}
+		},
+		OnInstallVBCable: func() error {
+			_, err := installer.InstallVBCableElevated()
+			return err
+		},
+	})
 
 	stopReaper := make(chan struct{})
 	go authMgr.StartReaper(stopReaper)
 
 	addr := fmt.Sprintf("0.0.0.0:%d", cfg.Port)
-	ln, err := net.Listen("tcp", addr)
+	rawLn, err := net.Listen("tcp", addr)
 	if err != nil {
 		if !*headlessFlag {
 			installer.ShowError("DeskTap Port In Use", fmt.Sprintf("Could not listen on %s:\n%v", addr, err))
 		}
 		log.Fatalf("DeskTap failed to listen on %s: %v", addr, err)
 	}
+	httpsLn := tlsutil.WrapHTTPSWithRedirect(rawLn, tlsBundle.TLSConfig)
 
 	httpServer := &http.Server{
 		Handler:           srv.Handler(),
@@ -183,8 +232,8 @@ func main() {
 	}
 
 	go func() {
-		if err := httpServer.Serve(ln); err != nil && err != http.ErrServerClosed {
-			log.Printf("HTTP server error: %v", err)
+		if err := httpServer.Serve(httpsLn); err != nil && err != http.ErrServerClosed {
+			log.Printf("HTTPS server error: %v", err)
 		}
 	}()
 
@@ -195,6 +244,7 @@ func main() {
 		}
 		stopOnce = true
 		close(stopReaper)
+		audioEng.Stop()
 		authMgr.DisconnectAll()
 		ctrl.ReleaseAll()
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -203,7 +253,7 @@ func main() {
 	}
 
 	if *headlessFlag {
-		log.Printf("DeskTap headless listening on http://%s", addr)
+		log.Printf("DeskTap headless HTTPS listening on https://%s (vbcable=%v)", addr, initialAudio.VBCableInstalled)
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 		<-sigCh
@@ -212,8 +262,9 @@ func main() {
 	}
 
 	uiApp = winui.New(winui.Actions{
-		Port:        cfg.Port,
-		IsInstalled: isInstalled,
+		Port:             cfg.Port,
+		IsInstalled:      isInstalled,
+		VBCableInstalled: initialAudio.VBCableInstalled,
 		OnDenyPIN: func() {
 			authMgr.DenyPending()
 		},
@@ -225,8 +276,35 @@ func main() {
 			authMgr.SetPaused(next)
 			return next
 		},
+		OnMuteMic: func() {
+			srv.MuteMic()
+		},
+		OnInstallVBCable: func() {
+			audioEng.SetInstalling(true, "")
+			srv.BroadcastAudioStatus()
+			_, err := installer.InstallVBCableElevated()
+			for i := 0; i < 6; i++ {
+				if audioEng.RefreshDevices().VBCableInstalled {
+					break
+				}
+				time.Sleep(500 * time.Millisecond)
+			}
+			errMsg := ""
+			if err != nil {
+				errMsg = err.Error()
+				installer.ShowError("VB-CABLE Install Failed", err.Error())
+			}
+			audioEng.SetInstalling(false, errMsg)
+			audioEng.RefreshDevices()
+			srv.BroadcastAudioStatus()
+		},
 		OnInstall: func() {
+			res := installer.PromptSetupDialog(audioEng.RefreshDevices().VBCableInstalled)
+			if res.Choice != installer.ChoiceInstall {
+				return
+			}
 			opts := installer.DefaultOptions(cfg.Port)
+			opts.InstallVBCable = res.InstallVBCable
 			if _, err := installer.Install(opts); err != nil {
 				installer.ShowError("DeskTap Install Failed", err.Error())
 				return
