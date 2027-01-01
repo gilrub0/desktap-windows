@@ -20,6 +20,7 @@
   let settings = loadSettings();
   let state = {
     hostName: 'Windows PC',
+    hostVersion: '',
     challengeId: null,
     pinExpiresAt: 0,
     pinTimer: null,
@@ -128,6 +129,10 @@
   const vbcableDesc = $('vbcable-desc');
   const installVbcableBtn = $('install-vbcable-btn');
   const recheckVbcableBtn = $('recheck-vbcable-btn');
+  const updateBadge = $('update-badge');
+  const updateDesc = $('update-desc');
+  const checkUpdateBtn = $('check-update-btn');
+  const applyUpdateBtn = $('apply-update-btn');
 
   function loadSettings() {
     try {
@@ -209,6 +214,12 @@
       if (!res.ok) throw new Error('Host unreachable');
       const data = await res.json();
       state.hostName = data.hostName || 'Windows PC';
+      if (data.version) {
+        state.hostVersion = data.version;
+        if (updateBadge && updateBadge.className === 'driver-badge') {
+          updateBadge.textContent = `v${data.version}`;
+        }
+      }
       hostBadge.textContent = `Host: ${state.hostName}`;
       pcNameEl.textContent = state.hostName;
       if (data.audio) applyAudioStatus(data.audio);
@@ -1367,6 +1378,137 @@
     applyMicMode(settings.micMode || 'toggle');
   }
 
+  function initUpdateUI() {
+    if (!checkUpdateBtn || !applyUpdateBtn) return;
+    let pendingVersion = '';
+
+    const setUpdateUI = (badgeText, badgeClass, descText, showApply, applyLabel) => {
+      updateBadge.textContent = badgeText;
+      updateBadge.className = badgeClass ? `driver-badge ${badgeClass}` : 'driver-badge';
+      updateDesc.textContent = descText;
+      applyUpdateBtn.hidden = !showApply;
+      if (applyLabel) applyUpdateBtn.textContent = applyLabel;
+    };
+
+    checkUpdateBtn.addEventListener('click', async () => {
+      if (!state.token) {
+        setUpdateUI('Connect First', '', 'Connect to your PC before checking for updates.', false);
+        return;
+      }
+      checkUpdateBtn.disabled = true;
+      applyUpdateBtn.disabled = true;
+      setUpdateUI('Checking…', 'is-busy', 'Checking GitHub Releases for a newer version…', false);
+      try {
+        const res = await fetch('/api/update/check', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${state.token}` },
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setUpdateUI('Check Failed', '', data.error || 'Could not check GitHub Releases.', false);
+          return;
+        }
+        state.hostVersion = data.currentVersion || state.hostVersion;
+        if (!data.updateAvailable) {
+          pendingVersion = '';
+          setUpdateUI(
+            'Up to Date',
+            'is-ready',
+            `PC host is running the latest release (v${data.currentVersion}).`,
+            false,
+          );
+          return;
+        }
+        pendingVersion = data.latestVersion;
+        setUpdateUI(
+          `v${data.latestVersion} Available`,
+          'is-update',
+          `New release v${data.latestVersion} is ready to install (current: v${data.currentVersion}).`,
+          true,
+          `Update to v${data.latestVersion}`,
+        );
+      } catch (_) {
+        setUpdateUI('Check Failed', '', 'Network error while checking for updates.', false);
+      } finally {
+        checkUpdateBtn.disabled = false;
+        applyUpdateBtn.disabled = false;
+      }
+    });
+
+    applyUpdateBtn.addEventListener('click', async () => {
+      if (!state.token) return;
+      checkUpdateBtn.disabled = true;
+      applyUpdateBtn.disabled = true;
+      setUpdateUI(
+        'Updating…',
+        'is-busy',
+        'Downloading, verifying SHA-256, and restarting DeskTap on your PC…',
+        true,
+        'Updating…',
+      );
+      try {
+        const res = await fetch('/api/update/apply', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${state.token}` },
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setUpdateUI(
+            'Update Failed',
+            '',
+            data.error || 'Could not download or apply the update.',
+            !!pendingVersion,
+            pendingVersion ? `Update to v${pendingVersion}` : 'Update & Restart PC',
+          );
+          return;
+        }
+        if (!data.updated) {
+          pendingVersion = '';
+          setUpdateUI(
+            'Up to Date',
+            'is-ready',
+            `PC host is already running v${data.currentVersion || state.hostVersion}.`,
+            false,
+          );
+          return;
+        }
+
+        const targetVer = data.restartingVersion || pendingVersion;
+        pendingVersion = '';
+        settingsDialog.close();
+        returnToLockView('');
+        setPinStatus(`Updating PC host to v${targetVer}… waiting for restart`);
+
+        let updatedReady = false;
+        for (let attempt = 0; attempt < 10; attempt++) {
+          await new Promise((r) => setTimeout(r, 1200));
+          const ok = await fetchInfo();
+          if (ok && (!targetVer || state.hostVersion === targetVer)) {
+            updatedReady = true;
+            break;
+          }
+        }
+        if (updatedReady) {
+          setPinStatus(`Updated to v${state.hostVersion}! Tap Request PIN to reconnect.`, 'ok');
+          setUpdateUI(`v${state.hostVersion}`, '', 'Check GitHub Releases for a newer DeskTap version on your PC.', false);
+        } else {
+          setPinStatus('Host is still restarting. Wait a moment and tap Request PIN.');
+        }
+      } catch (_) {
+        setUpdateUI(
+          'Update Failed',
+          '',
+          'Connection lost while starting update on PC.',
+          !!pendingVersion,
+          pendingVersion ? `Update to v${pendingVersion}` : 'Update & Restart PC',
+        );
+      } finally {
+        checkUpdateBtn.disabled = false;
+        applyUpdateBtn.disabled = false;
+      }
+    });
+  }
+
   // ---------- Form Wiring & Boot ----------
   pinForm.addEventListener('submit', (e) => {
     e.preventDefault();
@@ -1399,6 +1541,7 @@
   initTrackpad();
   initKeyboard();
   initMicUI();
+  initUpdateUI();
   fetchInfo().then((ok) => {
     if (ok) {
       requestPIN();

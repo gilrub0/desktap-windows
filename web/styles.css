@@ -950,6 +950,11 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   color: var(--warn);
 }
 
+.driver-badge.is-update {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+  color: var(--accent);
+}
+
 .driver-actions {
   display: flex;
   flex-wrap: wrap;
