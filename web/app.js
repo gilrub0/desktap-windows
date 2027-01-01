@@ -84,6 +84,7 @@
   const trackpadHint = $('trackpad-hint');
   const gestureHud = $('gesture-hud');
   const quickKbdBtn = $('quick-kbd-btn');
+  const quickTrackpadBtn = $('quick-trackpad-btn');
   const btnLeftClick = $('btn-left-click');
   const btnDragLock = $('btn-drag-lock');
   const btnRightClick = $('btn-right-click');
@@ -92,6 +93,7 @@
   const kbdComposeTab = $('kbd-compose-tab');
   const kbdReleaseMods = $('kbd-release-mods');
   const liveTypeBox = $('live-type-box');
+  const liveStatusLabel = $('live-status-label');
   const liveInput = $('live-input');
   const lastSentEl = $('last-sent');
   const focusKbdBtn = $('focus-kbd-btn');
@@ -862,9 +864,16 @@
 
     // Live Input streaming with IME safety & sentinel backspace
     liveInput.addEventListener('focus', () => {
+      liveTypeBox.classList.add('is-focused');
+      liveStatusLabel.textContent = 'Streaming live';
       if (!liveInput.value.startsWith(SENTINEL)) {
         resetLiveInput();
       }
+    });
+
+    liveInput.addEventListener('blur', () => {
+      liveTypeBox.classList.remove('is-focused');
+      liveStatusLabel.textContent = 'Tap to type';
     });
 
     liveInput.addEventListener('compositionstart', () => {
