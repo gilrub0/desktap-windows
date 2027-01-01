@@ -2,10 +2,16 @@ package server
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,6 +21,7 @@ import (
 	"desktap/internal/auth"
 	"desktap/internal/config"
 	"desktap/internal/input"
+	"desktap/internal/updater"
 	"desktap/web"
 )
 
@@ -217,3 +224,185 @@ func TestLANOnlyMiddlewareRejectsPublicIP(t *testing.T) {
 		t.Fatalf("expected 200 for LAN IP, got %d", rec2.Code)
 	}
 }
+
+func TestUpdateEndpointsAuthCheckAndApply(t *testing.T) {
+	dir := t.TempDir()
+	exePath := filepath.Join(dir, "desktap.exe")
+	if err := os.WriteFile(exePath, []byte("MZ-old"), 0o755); err != nil {
+		t.Fatalf("write temp exe: %v", err)
+	}
+
+	newPayload := []byte("MZ-new")
+	sum := sha256.Sum256(newPayload)
+	sumHex := hex.EncodeToString(sum[:])
+
+	var blockDownload sync.Mutex
+	var gh *httptest.Server
+	gh = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/gilrub0/desktap-windows/releases/latest":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v1.2.0",
+				"html_url": "https://github.com/gilrub0/desktap-windows/releases/tag/v1.2.0",
+				"body":     "New updater release",
+				"assets": []map[string]any{
+					{"name": "desktap.exe", "browser_download_url": gh.URL + "/dl/desktap.exe"},
+					{"name": "SHA256SUMS.txt", "browser_download_url": gh.URL + "/dl/SHA256SUMS.txt"},
+				},
+			})
+		case "/dl/SHA256SUMS.txt":
+			_, _ = fmt.Fprintf(w, "%s  desktap.exe\n", sumHex)
+		case "/dl/desktap.exe":
+			blockDownload.Lock()
+			defer blockDownload.Unlock()
+			_, _ = w.Write(newPayload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer gh.Close()
+
+	cfg := config.Default()
+	pinReady := make(chan string, 1)
+	mgr := auth.NewManager(cfg, auth.Callbacks{
+		OnPINRequested: func(ch auth.PendingChallenge) {
+			pinReady <- ch.PIN
+		},
+	})
+	upd := updater.New(updater.Config{
+		CurrentVersion: "1.1.1",
+		APIBase:        gh.URL,
+		ExecutablePath: func() (string, error) { return exePath, nil },
+	})
+	restartCh := make(chan string, 1)
+	srv := New(cfg, mgr, &input.MockController{}, web.FS(), Options{
+		Updater: upd,
+		OnRestartForUpdate: func(newVersion string) {
+			restartCh <- newVersion
+		},
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Method & Auth guards
+	getResp, err := http.Get(ts.URL + "/api/update/check")
+	if err != nil {
+		t.Fatal(err)
+	}
+	getResp.Body.Close()
+	if getResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /api/update/check status = %d, want 405", getResp.StatusCode)
+	}
+
+	for _, ep := range []string{"/api/update/check", "/api/update/apply"} {
+		unauthResp, err := http.Post(ts.URL+ep, "application/json", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		unauthResp.Body.Close()
+		if unauthResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated POST %s status = %d, want 401", ep, unauthResp.StatusCode)
+		}
+	}
+
+	// 2. Pair a phone session to obtain a valid Bearer token
+	reqResp, err := http.Post(ts.URL+"/api/session/request", "application/json", bytes.NewBufferString(`{"deviceName":"Test Phone"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reqData struct {
+		ChallengeID string `json:"challengeId"`
+	}
+	_ = json.NewDecoder(reqResp.Body).Decode(&reqData)
+	reqResp.Body.Close()
+
+	pin := <-pinReady
+	verBody, _ := json.Marshal(map[string]string{"challengeId": reqData.ChallengeID, "pin": pin})
+	verResp, err := http.Post(ts.URL+"/api/session/verify", "application/json", bytes.NewReader(verBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var verData struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(verResp.Body).Decode(&verData)
+	verResp.Body.Close()
+
+	doAuthPost := func(path string) (*http.Response, error) {
+		req, err := http.NewRequest(http.MethodPost, ts.URL+path, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+verData.Token)
+		return http.DefaultClient.Do(req)
+	}
+
+	// 3. Authenticated check
+	chkResp, err := doAuthPost("/api/update/check")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chkResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/update/check status = %d, want 200", chkResp.StatusCode)
+	}
+	var chkResult updater.CheckResult
+	if err := json.NewDecoder(chkResp.Body).Decode(&chkResult); err != nil {
+		t.Fatal(err)
+	}
+	chkResp.Body.Close()
+	if !chkResult.UpdateAvailable || chkResult.LatestVersion != "1.2.0" {
+		t.Fatalf("unexpected check result: %+v", chkResult)
+	}
+
+	// 4. Authenticated apply + concurrent 409 check
+	blockDownload.Lock()
+	applyDone := make(chan *http.Response, 1)
+	go func() {
+		r, _ := doAuthPost("/api/update/apply")
+		applyDone <- r
+	}()
+
+	// Wait briefly until first apply enters download, then verify second apply gets 409
+	time.Sleep(40 * time.Millisecond)
+	dupResp, err := doAuthPost("/api/update/apply")
+	if err != nil {
+		blockDownload.Unlock()
+		t.Fatal(err)
+	}
+	dupResp.Body.Close()
+	if dupResp.StatusCode != http.StatusConflict {
+		blockDownload.Unlock()
+		t.Fatalf("concurrent POST /api/update/apply status = %d, want 409", dupResp.StatusCode)
+	}
+	blockDownload.Unlock()
+
+	appResp := <-applyDone
+	if appResp == nil || appResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/update/apply failed: %v", appResp)
+	}
+	var appData struct {
+		OK                bool   `json:"ok"`
+		Updated           bool   `json:"updated"`
+		RestartingVersion string `json:"restartingVersion"`
+	}
+	_ = json.NewDecoder(appResp.Body).Decode(&appData)
+	appResp.Body.Close()
+	if !appData.OK || !appData.Updated || appData.RestartingVersion != "1.2.0" {
+		t.Fatalf("unexpected apply response: %+v", appData)
+	}
+
+	gotBytes, err := os.ReadFile(exePath)
+	if err != nil || string(gotBytes) != "MZ-new" {
+		t.Fatalf("expected exePath updated to MZ-new, got %q (err=%v)", string(gotBytes), err)
+	}
+
+	select {
+	case v := <-restartCh:
+		if v != "1.2.0" {
+			t.Fatalf("restart callback version = %q, want 1.2.0", v)
+		}
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatalf("timed out waiting for OnRestartForUpdate callback")
+	}
+}
+

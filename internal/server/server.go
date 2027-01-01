@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -19,30 +20,35 @@ import (
 	"desktap/internal/config"
 	"desktap/internal/input"
 	"desktap/internal/netinfo"
+	"desktap/internal/updater"
 )
 
 const AppVersion = "1.1.1"
 
 // Options configures optional capabilities on DeskTap's HTTP/WebSocket Server.
 type Options struct {
-	Audio            audio.Engine
-	CACertPEM        []byte
-	OnMicChanged     func(live bool, vbInstalled bool)
-	OnInstallVBCable func() error
+	Audio              audio.Engine
+	CACertPEM          []byte
+	OnMicChanged       func(live bool, vbInstalled bool)
+	OnInstallVBCable   func() error
+	Updater            *updater.Updater
+	OnRestartForUpdate func(newVersion string)
 }
 
 // Server exposes DeskTap's embedded PWA, pairing REST endpoints, audio status, and input/mic WebSocket.
 type Server struct {
-	cfg              config.Config
-	authMgr          *auth.Manager
-	ctrl             input.Controller
-	audioEng         audio.Engine
-	caCertPEM        []byte
-	onMicChanged     func(live bool, vbInstalled bool)
-	onInstallVBCable func() error
-	webFS            fs.FS
-	hostName         string
-	mux              *http.ServeMux
+	cfg                config.Config
+	authMgr            *auth.Manager
+	ctrl               input.Controller
+	audioEng           audio.Engine
+	caCertPEM          []byte
+	onMicChanged       func(live bool, vbInstalled bool)
+	onInstallVBCable   func() error
+	updater            *updater.Updater
+	onRestartForUpdate func(newVersion string)
+	webFS              fs.FS
+	hostName           string
+	mux                *http.ServeMux
 
 	wsMu     sync.Mutex
 	activeWS *wsClient
@@ -75,16 +81,18 @@ func New(cfg config.Config, authMgr *auth.Manager, ctrl input.Controller, webFS 
 		opt.Audio = audio.NewMockEngine(false)
 	}
 	s := &Server{
-		cfg:              cfg,
-		authMgr:          authMgr,
-		ctrl:             ctrl,
-		audioEng:         opt.Audio,
-		caCertPEM:        opt.CACertPEM,
-		onMicChanged:     opt.OnMicChanged,
-		onInstallVBCable: opt.OnInstallVBCable,
-		webFS:            webFS,
-		hostName:         hostName,
-		mux:              http.NewServeMux(),
+		cfg:                cfg,
+		authMgr:            authMgr,
+		ctrl:               ctrl,
+		audioEng:           opt.Audio,
+		caCertPEM:          opt.CACertPEM,
+		onMicChanged:       opt.OnMicChanged,
+		onInstallVBCable:   opt.OnInstallVBCable,
+		updater:            opt.Updater,
+		onRestartForUpdate: opt.OnRestartForUpdate,
+		webFS:              webFS,
+		hostName:           hostName,
+		mux:                http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
@@ -174,6 +182,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/audio/status", s.handleAudioStatus)
 	s.mux.HandleFunc("/api/audio/device", s.handleAudioDevice)
 	s.mux.HandleFunc("/api/audio/install-vbcable", s.handleInstallVBCable)
+	s.mux.HandleFunc("/api/update/check", s.handleUpdateCheck)
+	s.mux.HandleFunc("/api/update/apply", s.handleUpdateApply)
 	s.mux.HandleFunc("/api/session/request", s.handleSessionRequest)
 	s.mux.HandleFunc("/api/session/verify", s.handleSessionVerify)
 	s.mux.HandleFunc("/api/session/logout", s.handleSessionLogout)
@@ -320,6 +330,76 @@ func (s *Server) handleInstallVBCable(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "installing": true, "audio": s.audioEng.Status()})
+}
+
+func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAuthHeader(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "authentication required"})
+		return
+	}
+	if s.updater == nil {
+		writeJSON(w, http.StatusNotImplemented, map[string]any{"error": "self-updater unavailable on this host"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	res, err := s.updater.Check(ctx)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAuthHeader(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "authentication required"})
+		return
+	}
+	if s.updater == nil {
+		writeJSON(w, http.StatusNotImplemented, map[string]any{"error": "self-updater unavailable on this host"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	res, err := s.updater.DownloadAndApply(ctx)
+	if err != nil {
+		switch {
+		case errors.Is(err, updater.ErrNoUpdateAvailable):
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":             true,
+				"updated":        false,
+				"currentVersion": res.CurrentVersion,
+			})
+		case errors.Is(err, updater.ErrUpdateInProgress):
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		default:
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		}
+		return
+	}
+
+	if s.onRestartForUpdate != nil {
+		ver := res.LatestVersion
+		time.AfterFunc(300*time.Millisecond, func() {
+			s.onRestartForUpdate(ver)
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                true,
+		"updated":           true,
+		"restartingVersion": res.LatestVersion,
+	})
 }
 
 func (s *Server) handleSessionRequest(w http.ResponseWriter, r *http.Request) {
