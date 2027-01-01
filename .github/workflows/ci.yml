@@ -1,0 +1,46 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Run tests
+        shell: pwsh
+        env:
+          CGO_ENABLED: "0"
+        run: go test -v ./...
+
+      - name: Build desktap.exe
+        shell: pwsh
+        env:
+          CGO_ENABLED: "0"
+          GOOS: windows
+          GOARCH: amd64
+        run: |
+          New-Item -ItemType Directory -Force -Path bin | Out-Null
+          go build -trimpath -ldflags="-s -w -H=windowsgui" -o bin/desktap.exe ./cmd/desktap
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktap-windows-amd64
+          path: bin/desktap.exe
+          if-no-files-found: error

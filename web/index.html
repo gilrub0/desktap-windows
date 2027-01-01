@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#0b1120">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>DeskTap</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <!-- View 1: Dynamic PIN Pairing Gate -->
+  <main id="lock-view" class="lock-view">
+    <section class="lock-card" aria-labelledby="lock-title">
+      <div class="brand-row">
+        <img src="/icon.svg" alt="" width="44" height="44" class="brand-icon" aria-hidden="true">
+        <div>
+          <h1 id="lock-title">DeskTap</h1>
+          <p id="host-badge" class="muted">Connecting to PC…</p>
+        </div>
+      </div>
+
+      <p id="pin-instructions" class="instructions">
+        Tap <strong>Request PIN</strong> to show a one-time 6-digit code on your PC screen.
+      </p>
+
+      <form id="pin-form" class="pin-form" novalidate>
+        <label for="pin-input" class="field-label">6-Digit PC PIN</label>
+        <input
+          id="pin-input"
+          class="pin-input"
+          type="text"
+          inputmode="numeric"
+          pattern="[0-9]*"
+          maxlength="6"
+          autocomplete="one-time-code"
+          placeholder="000000"
+          aria-describedby="pin-status"
+          disabled
+        >
+        <p id="pin-status" class="pin-status" role="status" aria-live="polite"></p>
+        <div class="lock-actions">
+          <button type="submit" id="unlock-btn" class="btn btn-primary" disabled>Unlock Control</button>
+          <button type="button" id="request-pin-btn" class="btn btn-secondary">Request PIN</button>
+        </div>
+      </form>
+    </section>
+  </main>
+
+  <!-- View 2: Active Remote Controller -->
+  <div id="control-view" class="control-view" hidden>
+    <header class="topbar">
+      <div class="status-cluster">
+        <span id="conn-dot" class="conn-dot" aria-hidden="true"></span>
+        <div class="status-text">
+          <span id="pc-name" class="pc-name">DeskTap</span>
+          <span id="conn-label" class="conn-label">Connected</span>
+        </div>
+      </div>
+
+      <nav class="mode-tabs" aria-label="Control modes">
+        <button type="button" class="tab-btn is-active" data-mode="trackpad" aria-pressed="true">Trackpad</button>
+        <button type="button" class="tab-btn" data-mode="keyboard" aria-pressed="false">Keyboard</button>
+        <button type="button" class="tab-btn" data-mode="keys" aria-pressed="false">Keys</button>
+      </nav>
+
+      <div class="top-actions">
+        <button type="button" id="settings-btn" class="icon-btn" aria-label="Open settings" title="Settings">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+        </button>
+        <button type="button" id="lock-btn" class="icon-btn danger" aria-label="Lock and disconnect" title="Lock session">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+            <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="paused-banner" class="paused-banner" role="alert" hidden>
+      Remote input is paused from your PC tray.
+    </div>
+
+    <!-- Trackpad Panel -->
+    <section id="panel-trackpad" class="panel trackpad-panel" aria-label="Trackpad">
+      <div id="trackpad-surface" class="trackpad-surface" role="application" aria-label="Touch trackpad area" tabindex="0">
+        <div class="trackpad-hint" id="trackpad-hint">
+          <p><strong>1 finger</strong> move · tap click</p>
+          <p><strong>2 fingers</strong> scroll · tap right-click</p>
+          <p><strong>3 fingers</strong> tap middle-click</p>
+        </div>
+        <span id="gesture-hud" class="gesture-hud" aria-live="polite"></span>
+        <button type="button" id="quick-kbd-btn" class="fab-kbd" aria-label="Switch to keyboard" title="Open Keyboard">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2" y="4" width="20" height="16" rx="2"></rect>
+            <path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10"></path>
+          </svg>
+        </button>
+      </div>
+
+      <div class="mouse-buttons">
+        <button type="button" id="btn-left-click" class="mouse-btn">Left</button>
+        <button type="button" id="btn-drag-lock" class="mouse-btn mouse-btn-mid" aria-pressed="false">Drag Lock</button>
+        <button type="button" id="btn-right-click" class="mouse-btn">Right</button>
+      </div>
+    </section>
+
+    <!-- Keyboard Panel -->
+    <section id="panel-keyboard" class="panel keyboard-panel" aria-label="Keyboard" hidden>
+      <div class="kbd-mode-row">
+        <div class="segmented" role="group" aria-label="Typing mode">
+          <button type="button" id="kbd-live-tab" class="seg-btn is-active" aria-pressed="true">Live Type</button>
+          <button type="button" id="kbd-compose-tab" class="seg-btn" aria-pressed="false">Compose &amp; Send</button>
+        </div>
+        <button type="button" id="kbd-release-mods" class="btn-chip" title="Release stuck keys">Reset Keys</button>
+      </div>
+
+      <!-- Sticky Modifier Row -->
+      <div class="modifier-bar" role="group" aria-label="Modifier keys">
+        <button type="button" class="mod-btn" data-mod="ctrl" aria-pressed="false">Ctrl</button>
+        <button type="button" class="mod-btn" data-mod="alt" aria-pressed="false">Alt</button>
+        <button type="button" class="mod-btn" data-mod="shift" aria-pressed="false">Shift</button>
+        <button type="button" class="mod-btn" data-mod="win" aria-pressed="false">Win</button>
+      </div>
+
+      <!-- Quick Shortcuts Row -->
+      <div class="shortcut-bar" role="group" aria-label="Quick shortcuts">
+        <button type="button" class="key-chip" data-key="escape">Esc</button>
+        <button type="button" class="key-chip" data-key="tab">Tab</button>
+        <button type="button" class="key-chip" data-combo="ctrl+c">Copy</button>
+        <button type="button" class="key-chip" data-combo="ctrl+v">Paste</button>
+        <button type="button" class="key-chip" data-combo="ctrl+z">Undo</button>
+        <button type="button" class="key-chip" data-combo="ctrl+a">Select All</button>
+        <button type="button" class="key-chip" data-combo="alt+tab">Alt+Tab</button>
+        <button type="button" class="key-chip" data-key="backspace">Bksp</button>
+        <button type="button" class="key-chip" data-key="enter">Enter</button>
+      </div>
+
+      <!-- Live Typing Box -->
+      <div id="live-type-box" class="typing-card">
+        <label for="live-input" class="field-label">Tap below to open your phone keyboard (streams live)</label>
+        <textarea
+          id="live-input"
+          class="live-input"
+          rows="3"
+          autocapitalize="off"
+          autocomplete="off"
+          autocorrect="off"
+          spellcheck="false"
+          placeholder="Tap here and start typing on your PC…"
+        ></textarea>
+        <div class="live-footer">
+          <span id="last-sent" class="muted">Ready to type</span>
+          <button type="button" id="focus-kbd-btn" class="btn-chip">Open Keyboard</button>
+        </div>
+      </div>
+
+      <!-- Compose & Send Box -->
+      <form id="compose-form" class="typing-card" hidden>
+        <label for="compose-input" class="field-label">Draft text with phone autocorrect, then send all at once</label>
+        <textarea
+          id="compose-input"
+          class="compose-input"
+          rows="4"
+          placeholder="Type a message, URL, or command…"
+        ></textarea>
+        <div class="compose-actions">
+          <button type="submit" class="btn btn-primary">Send Text</button>
+          <button type="button" id="compose-send-enter" class="btn btn-secondary">Send + Enter</button>
+        </div>
+      </form>
+    </section>
+
+    <!-- Special Keys & Media Panel -->
+    <section id="panel-keys" class="panel keys-panel" aria-label="Special keys and media" hidden>
+      <div class="deck-card">
+        <h2>Media &amp; Volume</h2>
+        <div class="media-grid">
+          <button type="button" class="pad-key" data-key="volumedown" aria-label="Volume down">Vol −</button>
+          <button type="button" class="pad-key" data-key="volumemute" aria-label="Mute volume">Mute</button>
+          <button type="button" class="pad-key" data-key="volumeup" aria-label="Volume up">Vol +</button>
+          <button type="button" class="pad-key" data-key="mediaprev" aria-label="Previous track">⏮ Prev</button>
+          <button type="button" class="pad-key pad-key-accent" data-key="mediaplaypause" aria-label="Play or pause">⏯ Play</button>
+          <button type="button" class="pad-key" data-key="medianext" aria-label="Next track">Next ⏭</button>
+        </div>
+      </div>
+
+      <div class="deck-card">
+        <h2>Navigation</h2>
+        <div class="nav-layout">
+          <div class="dpad" role="group" aria-label="Arrow keys">
+            <button type="button" class="pad-key dpad-up" data-key="arrowup" aria-label="Arrow up">↑</button>
+            <button type="button" class="pad-key dpad-left" data-key="arrowleft" aria-label="Arrow left">←</button>
+            <button type="button" class="pad-key dpad-ok" data-key="enter">Enter</button>
+            <button type="button" class="pad-key dpad-right" data-key="arrowright" aria-label="Arrow right">→</button>
+            <button type="button" class="pad-key dpad-down" data-key="arrowdown" aria-label="Arrow down">↓</button>
+          </div>
+          <div class="nav-extras">
+            <button type="button" class="pad-key" data-key="home">Home</button>
+            <button type="button" class="pad-key" data-key="pageup">PgUp</button>
+            <button type="button" class="pad-key" data-key="end">End</button>
+            <button type="button" class="pad-key" data-key="pagedown">PgDn</button>
+            <button type="button" class="pad-key" data-key="escape">Esc</button>
+            <button type="button" class="pad-key" data-key="delete">Del</button>
+            <button type="button" class="pad-key" data-key="win">Win</button>
+            <button type="button" class="pad-key" data-key="printscreen">PrtSc</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="deck-card">
+        <h2>Function Keys</h2>
+        <div class="fkeys-grid">
+          <button type="button" class="pad-key" data-key="f1">F1</button>
+          <button type="button" class="pad-key" data-key="f2">F2</button>
+          <button type="button" class="pad-key" data-key="f3">F3</button>
+          <button type="button" class="pad-key" data-key="f4">F4</button>
+          <button type="button" class="pad-key" data-key="f5">F5</button>
+          <button type="button" class="pad-key" data-key="f6">F6</button>
+          <button type="button" class="pad-key" data-key="f7">F7</button>
+          <button type="button" class="pad-key" data-key="f8">F8</button>
+          <button type="button" class="pad-key" data-key="f9">F9</button>
+          <button type="button" class="pad-key" data-key="f10">F10</button>
+          <button type="button" class="pad-key" data-key="f11">F11</button>
+          <button type="button" class="pad-key" data-key="f12">F12</button>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Native Modal Settings Dialog -->
+  <dialog id="settings-dialog" class="settings-dialog" closedby="any" aria-labelledby="settings-title">
+    <div class="dialog-header">
+      <h2 id="settings-title">Controller Settings</h2>
+      <button type="button" id="close-settings-btn" class="icon-btn" aria-label="Close settings">✕</button>
+    </div>
+
+    <div class="settings-body">
+      <div class="setting-row">
+        <div class="setting-label-row">
+          <label for="opt-sensitivity">Trackpad Speed</label>
+          <output id="opt-sensitivity-val" for="opt-sensitivity">1.6x</output>
+        </div>
+        <input id="opt-sensitivity" type="range" min="0.6" max="3.2" step="0.1" value="1.6">
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-label-row">
+          <label for="opt-scroll">Scroll Speed</label>
+          <output id="opt-scroll-val" for="opt-scroll">1.4x</output>
+        </div>
+        <input id="opt-scroll" type="range" min="0.4" max="3.0" step="0.1" value="1.4">
+      </div>
+
+      <label class="toggle-row">
+        <input id="opt-natural-scroll" type="checkbox" checked>
+        <span>Natural scrolling (2-finger drag moves content)</span>
+      </label>
+
+      <label class="toggle-row">
+        <input id="opt-tap-click" type="checkbox" checked>
+        <span>Tap trackpad to click</span>
+      </label>
+
+      <div class="setting-row">
+        <label for="opt-theme">Appearance</label>
+        <select id="opt-theme" class="select-control">
+          <option value="system">System default</option>
+          <option value="dark">Dark</option>
+          <option value="light">Light</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="dialog-footer">
+      <button type="button" id="settings-done-btn" class="btn btn-primary">Done</button>
+    </div>
+  </dialog>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>
