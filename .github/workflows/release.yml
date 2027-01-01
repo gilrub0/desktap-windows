@@ -1,0 +1,62 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Run tests
+        shell: pwsh
+        env:
+          CGO_ENABLED: "0"
+        run: go test -v ./...
+
+      - name: Build desktap.exe
+        shell: pwsh
+        env:
+          CGO_ENABLED: "0"
+          GOOS: windows
+          GOARCH: amd64
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          go build -trimpath -ldflags="-s -w -H=windowsgui" -o dist/desktap.exe ./cmd/desktap
+          $hash = (Get-FileHash -Algorithm SHA256 dist/desktap.exe).Hash.ToLowerInvariant()
+          "$hash  desktap.exe" | Set-Content -NoNewline -Encoding ascii dist/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $lines = @(
+            '### Quick Start',
+            '1. Download **desktap.exe** below and double-click it.',
+            '2. Click **Yes** to install elevated Windows autostart (`DeskTapHost`) and a Private-LAN Windows Firewall rule (or **No** to run once in portable mode).',
+            '3. Scan the **Connect QR Code** with your phone on the same Wi-Fi network and enter the 6-digit PIN shown on your PC screen.',
+            '',
+            '### Highlights',
+            '- Single self-installing Windows binary (zero runtime dependencies, built cleanly from source via GitHub Actions)',
+            '- Dynamic 6-digit one-time PIN pairing (non-focus-stealing PC popup, 60s expiry, rate limiting & lockout)',
+            '- Multi-touch trackpad (1-finger move/tap/double-tap-drag, Drag Lock, 2-finger scroll & right-click, 3-finger middle-click)',
+            '- Live & Compose keyboard modes (Unicode/IME/emoji safe, sticky Ctrl/Alt/Shift/Win modifiers, shortcuts, D-pad, F1–F12, volume/media controls)',
+            '- Built-in System Tray Install / Uninstall menu (`desktap.exe --install` / `--uninstall`)'
+          )
+          $lines -join "`n" | Set-Content -Encoding utf8 dist/RELEASE_NOTES.md
+          gh release create $env:TAG_NAME dist/desktap.exe dist/SHA256SUMS.txt --title "DeskTap $env:TAG_NAME" --notes-file dist/RELEASE_NOTES.md --latest
