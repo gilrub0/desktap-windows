@@ -79,6 +79,7 @@ const (
 	menuPause          = 1004
 	menuMuteMic        = 1008
 	menuInstallVBCable = 1009
+	menuCheckUpdates   = 1010
 	menuInstall        = 1006
 	menuUninstall      = 1007
 	menuExit           = 1005
@@ -241,6 +242,7 @@ type Actions struct {
 	OnTogglePause    func() bool
 	OnMuteMic        func()
 	OnInstallVBCable func()
+	OnCheckUpdates   func()
 	OnInstall        func()
 	OnUninstall      func()
 	OnExit           func()
@@ -654,6 +656,9 @@ func (a *App) showTrayMenu() {
 	} else if a.actions.OnInstallVBCable != nil {
 		appendItem(mfString, menuInstallVBCable, "Install Virtual Mic Driver (VB-CABLE)...")
 	}
+	if a.actions.OnCheckUpdates != nil {
+		appendItem(mfString, menuCheckUpdates, "Check for Updates...")
+	}
 	if a.actions.IsInstalled {
 		if a.actions.OnUninstall != nil {
 			appendItem(mfString, menuUninstall, "Uninstall DeskTap...")
@@ -808,6 +813,10 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		case menuInstallVBCable:
 			if app.actions.OnInstallVBCable != nil {
 				go app.actions.OnInstallVBCable()
+			}
+		case menuCheckUpdates:
+			if app.actions.OnCheckUpdates != nil {
+				go app.actions.OnCheckUpdates()
 			}
 		case menuInstall:
 			if app.actions.OnInstall != nil {

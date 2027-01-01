@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -22,6 +24,7 @@ import (
 	"desktap/internal/installer"
 	"desktap/internal/server"
 	"desktap/internal/tlsutil"
+	"desktap/internal/updater"
 	"desktap/internal/winui"
 	"desktap/web"
 )
@@ -40,6 +43,8 @@ func main() {
 	targetDirFlag := flag.String("target-dir", "", "Internal: install target directory passed across UAC")
 	targetUserFlag := flag.String("target-user", "", "Internal: Windows logon user passed across UAC")
 	flag.Parse()
+
+	updater.CleanupOldExecutable("")
 
 	cfg, err := config.Load()
 	if err != nil {
@@ -99,12 +104,20 @@ func main() {
 	}
 
 	// Single-instance check: if already running, wake it to open the Connect QR window and exit.
+	var mutexHandle uintptr
+	releaseMutex := sync.OnceFunc(func() {
+		if mutexHandle != 0 {
+			_ = syscall.CloseHandle(syscall.Handle(mutexHandle))
+			mutexHandle = 0
+		}
+	})
 	if !*headlessFlag {
-		mutexHandle, isFirst := winui.AcquireSingleInstance()
+		var isFirst bool
+		mutexHandle, isFirst = winui.AcquireSingleInstance()
 		if !isFirst {
 			os.Exit(0)
 		}
-		defer syscall.CloseHandle(syscall.Handle(mutexHandle))
+		defer releaseMutex()
 	}
 
 	audioEng := audio.NewWinMMController()
@@ -195,6 +208,45 @@ func main() {
 	}
 
 	authMgr := auth.NewManager(cfg, callbacks)
+	upd := updater.New(updater.Config{CurrentVersion: server.AppVersion})
+
+	stopReaper := make(chan struct{})
+	var httpServer *http.Server
+	var stopOnce sync.Once
+	shutdown := func() {
+		stopOnce.Do(func() {
+			close(stopReaper)
+			audioEng.Stop()
+			authMgr.DisconnectAll()
+			ctrl.ReleaseAll()
+			if httpServer != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				_ = httpServer.Shutdown(ctx)
+			}
+		})
+	}
+
+	var restartOnce sync.Once
+	restartForUpdate := func(newVer string) {
+		restartOnce.Do(func() {
+			log.Printf("[DeskTap] Restarting into updated version v%s...", newVer)
+			shutdown()
+			releaseMutex()
+			if err := installer.RelaunchUpdatedBinary(cfg.Port, *headlessFlag); err != nil {
+				log.Printf("DeskTap relaunch failed: %v", err)
+				if !*headlessFlag {
+					installer.ShowError("DeskTap Restart Failed", fmt.Sprintf("DeskTap updated to v%s, but restarting automatically failed:\n%v\n\nPlease start DeskTap manually.", newVer, err))
+				}
+			}
+			if uiApp != nil {
+				uiApp.Quit()
+			} else {
+				os.Exit(0)
+			}
+		})
+	}
+
 	srv = server.New(cfg, authMgr, ctrl, web.FS(), server.Options{
 		Audio:     audioEng,
 		CACertPEM: tlsBundle.CACertPEM,
@@ -211,9 +263,10 @@ func main() {
 			_, err := installer.InstallVBCableElevated()
 			return err
 		},
+		Updater:            upd,
+		OnRestartForUpdate: restartForUpdate,
 	})
 
-	stopReaper := make(chan struct{})
 	go authMgr.StartReaper(stopReaper)
 
 	addr := fmt.Sprintf("0.0.0.0:%d", cfg.Port)
@@ -226,7 +279,7 @@ func main() {
 	}
 	httpsLn := tlsutil.WrapHTTPSWithRedirect(rawLn, tlsBundle.TLSConfig)
 
-	httpServer := &http.Server{
+	httpServer = &http.Server{
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
@@ -237,21 +290,6 @@ func main() {
 		}
 	}()
 
-	var stopOnce bool
-	shutdown := func() {
-		if stopOnce {
-			return
-		}
-		stopOnce = true
-		close(stopReaper)
-		audioEng.Stop()
-		authMgr.DisconnectAll()
-		ctrl.ReleaseAll()
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = httpServer.Shutdown(ctx)
-	}
-
 	if *headlessFlag {
 		log.Printf("DeskTap headless HTTPS listening on https://%s (vbcable=%v)", addr, initialAudio.VBCableInstalled)
 		sigCh := make(chan os.Signal, 1)
@@ -261,6 +299,7 @@ func main() {
 		return
 	}
 
+	var trayUpdateMu sync.Mutex
 	uiApp = winui.New(winui.Actions{
 		Port:             cfg.Port,
 		IsInstalled:      isInstalled,
@@ -297,6 +336,40 @@ func main() {
 			audioEng.SetInstalling(false, errMsg)
 			audioEng.RefreshDevices()
 			srv.BroadcastAudioStatus()
+		},
+		OnCheckUpdates: func() {
+			if !trayUpdateMu.TryLock() {
+				return
+			}
+			defer trayUpdateMu.Unlock()
+
+			chkCtx, chkCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			res, err := upd.Check(chkCtx)
+			chkCancel()
+			if err != nil {
+				installer.ShowError("DeskTap Update Check Failed", fmt.Sprintf("Could not check GitHub Releases:\n%v", err))
+				return
+			}
+			if !res.UpdateAvailable {
+				installer.ShowInfo("DeskTap Up to Date", fmt.Sprintf("You're running the latest version of DeskTap (v%s).", res.CurrentVersion))
+				return
+			}
+			if !installer.ConfirmUpdate(res.CurrentVersion, res.LatestVersion) {
+				return
+			}
+
+			applyCtx, applyCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			applied, err := upd.DownloadAndApply(applyCtx)
+			applyCancel()
+			if err != nil {
+				if errors.Is(err, updater.ErrUpdateInProgress) {
+					installer.ShowInfo("DeskTap Update", "An update is already in progress.")
+					return
+				}
+				installer.ShowError("DeskTap Update Failed", fmt.Sprintf("Could not update DeskTap:\n%v", err))
+				return
+			}
+			restartForUpdate(applied.LatestVersion)
 		},
 		OnInstall: func() {
 			res := installer.PromptSetupDialog(audioEng.RefreshDevices().VBCableInstalled)
