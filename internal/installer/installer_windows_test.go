@@ -57,3 +57,15 @@ func TestEncodeUTF16LEWithBOM(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildRelaunchArgs(t *testing.T) {
+	if got := strings.Join(BuildRelaunchArgs(8765, true, false), " "); got != "--headless --port 8765" {
+		t.Fatalf("headless args = %q", got)
+	}
+	if got := strings.Join(BuildRelaunchArgs(8765, false, true), " "); got != "--autostart --port 8765" {
+		t.Fatalf("installed fallback args = %q", got)
+	}
+	if got := strings.Join(BuildRelaunchArgs(8765, false, false), " "); got != "--portable --port 8765" {
+		t.Fatalf("portable args = %q", got)
+	}
+}

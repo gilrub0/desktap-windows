@@ -171,6 +171,16 @@ func ConfirmUninstall() bool {
 	return messageBox(title, body, mbYesNo|mbIconWarning|mbSetFg) == idYes
 }
 
+// ConfirmUpdate asks the user whether to download, verify, and restart into a newly available release.
+func ConfirmUpdate(currentVer, latestVer string) bool {
+	title := "DeskTap Update Available"
+	body := fmt.Sprintf(
+		"DeskTap v%s is available on GitHub (current: v%s).\n\nDownload, verify SHA-256, and restart DeskTap now?",
+		latestVer, currentVer,
+	)
+	return messageBox(title, body, mbYesNo|mbIconQuestion|mbSetFg) == idYes
+}
+
 // ShowInfo displays a native Windows info dialog.
 func ShowInfo(title, body string) {
 	messageBox(title, body, mbOK|mbIconInfo|mbSetFg)
@@ -337,6 +347,48 @@ func Uninstall(targetDir string) (elevatedRelaunch bool, err error) {
 	}
 
 	return false, nil
+}
+
+// BuildRelaunchArgs returns the direct CLI flags used when starting an updated DeskTap binary.
+func BuildRelaunchArgs(port int, headless bool, isInstalledDir bool) []string {
+	if port <= 0 {
+		port = config.Default().Port
+	}
+	portStr := fmt.Sprintf("%d", port)
+	switch {
+	case headless:
+		return []string{"--headless", "--port", portStr}
+	case isInstalledDir:
+		return []string{"--autostart", "--port", portStr}
+	default:
+		return []string{"--portable", "--port", portStr}
+	}
+}
+
+// RelaunchUpdatedBinary launches the newly swapped DeskTap executable after an in-place update.
+// When running from the installed directory, it prefers starting the Scheduled Task so HighestAvailable
+// elevation is preserved without any UAC prompt, falling back to direct execution if the task is absent.
+func RelaunchUpdatedBinary(port int, headless bool) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("locate updated executable: %w", err)
+	}
+	if resolved, evalErr := filepath.EvalSymlinks(exe); evalErr == nil && resolved != "" {
+		exe = resolved
+	}
+
+	inInstallDir := IsRunningFromInstallDir()
+	if !headless && inInstallDir {
+		if _, taskErr := runHidden("schtasks.exe", "/Run", "/TN", TaskName); taskErr == nil {
+			return nil
+		}
+	}
+
+	args := BuildRelaunchArgs(port, headless, inInstallDir)
+	cmd := exec.Command(exe, args...)
+	cmd.Dir = filepath.Dir(exe)
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
+	return cmd.Start()
 }
 
 func stopOtherInstances(selfPID int) {
