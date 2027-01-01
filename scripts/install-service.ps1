@@ -43,7 +43,7 @@ Write-Host "Installed binary to $TargetExe"
 
 # Register Windows Scheduled Task to autostart silently at login with Highest Privileges
 $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-$action = New-ScheduledTaskAction -Execute $TargetExe -Argument "--port $Port" -WorkingDirectory $InstallDir
+$action = New-ScheduledTaskAction -Execute $TargetExe -Argument "--autostart --port $Port" -WorkingDirectory $InstallDir
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
 $taskPrincipal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet `

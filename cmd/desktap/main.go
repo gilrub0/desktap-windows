@@ -17,6 +17,7 @@ import (
 	"desktap/internal/auth"
 	"desktap/internal/config"
 	"desktap/internal/input"
+	"desktap/internal/installer"
 	"desktap/internal/server"
 	"desktap/internal/winui"
 	"desktap/web"
@@ -25,7 +26,14 @@ import (
 func main() {
 	portFlag := flag.Int("port", 0, "TCP port to listen on (overrides config.json)")
 	showQRFlag := flag.Bool("show-qr", false, "Open the Connect QR Code window immediately on start")
+	autostartFlag := flag.Bool("autostart", false, "Run silently in the System Tray (used by Windows login task)")
+	portableFlag := flag.Bool("portable", false, "Run once without prompting to install autostart service")
 	headlessFlag := flag.Bool("headless", false, "Run without tray icon or native popups (logs PINs to stdout)")
+	installFlag := flag.Bool("install", false, "Install DeskTap autostart service and Private-LAN firewall rule")
+	uninstallFlag := flag.Bool("uninstall", false, "Remove DeskTap autostart service, firewall rule, and binary")
+	noLaunchFlag := flag.Bool("no-launch", false, "Do not launch DeskTap after --install")
+	targetDirFlag := flag.String("target-dir", "", "Internal: install target directory passed across UAC")
+	targetUserFlag := flag.String("target-user", "", "Internal: Windows logon user passed across UAC")
 	flag.Parse()
 
 	cfg, err := config.Load()
@@ -37,13 +45,71 @@ func main() {
 		cfg.Port = *portFlag
 	}
 
+	// Explicit --install mode
+	if *installFlag {
+		opts := installer.DefaultOptions(cfg.Port)
+		if *targetDirFlag != "" {
+			opts.TargetDir = *targetDirFlag
+		}
+		if *targetUserFlag != "" {
+			opts.TargetUser = *targetUserFlag
+		}
+		opts.NoLaunch = *noLaunchFlag
+		if _, err := installer.Install(opts); err != nil {
+			installer.ShowError("DeskTap Install Failed", err.Error())
+			os.Exit(1)
+		}
+		return
+	}
+
+	// Explicit --uninstall mode
+	if *uninstallFlag {
+		targetDir := *targetDirFlag
+		if targetDir == "" {
+			targetDir = config.DataDir()
+		}
+		relaunched, err := installer.Uninstall(targetDir)
+		if err != nil {
+			installer.ShowError("DeskTap Uninstall Failed", err.Error())
+			os.Exit(1)
+		}
+		if !relaunched {
+			installer.ShowInfo("DeskTap Uninstalled", "DeskTap's autostart task, Private-LAN firewall rule, and installed binary have been removed.")
+		}
+		return
+	}
+
+	// Single-instance check: if already running, wake it to open the Connect QR window and exit.
 	if !*headlessFlag {
 		mutexHandle, isFirst := winui.AcquireSingleInstance()
 		if !isFirst {
-			// Another DeskTap instance is already running and was signaled to show its QR window.
 			os.Exit(0)
 		}
 		defer syscall.CloseHandle(syscall.Handle(mutexHandle))
+	}
+
+	// First-run self-installer experience when a user double-clicks a downloaded desktap.exe
+	isInstalled := installer.IsRunningFromInstallDir() || installer.IsInstalled()
+	autoShowQR := *showQRFlag
+	if !*headlessFlag && !*autostartFlag {
+		if !installer.IsRunningFromInstallDir() && !*portableFlag && !*showQRFlag {
+			switch installer.PromptFirstRun() {
+			case installer.ChoiceInstall:
+				opts := installer.DefaultOptions(cfg.Port)
+				if _, err := installer.Install(opts); err != nil {
+					installer.ShowError("DeskTap Install Failed", err.Error())
+					os.Exit(1)
+				}
+				return
+			case installer.ChoiceCancel:
+				return
+			case installer.ChoicePortable:
+				autoShowQR = true
+			}
+		} else {
+			// Manual double-click of installed desktap.exe (or --portable) opens QR immediately
+			autoShowQR = true
+		}
 	}
 
 	ctrl := input.NewWin32Controller()
@@ -105,6 +171,9 @@ func main() {
 	addr := fmt.Sprintf("0.0.0.0:%d", cfg.Port)
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
+		if !*headlessFlag {
+			installer.ShowError("DeskTap Port In Use", fmt.Sprintf("Could not listen on %s:\n%v", addr, err))
+		}
 		log.Fatalf("DeskTap failed to listen on %s: %v", addr, err)
 	}
 
@@ -119,7 +188,12 @@ func main() {
 		}
 	}()
 
+	var stopOnce bool
 	shutdown := func() {
+		if stopOnce {
+			return
+		}
+		stopOnce = true
 		close(stopReaper)
 		authMgr.DisconnectAll()
 		ctrl.ReleaseAll()
@@ -138,7 +212,8 @@ func main() {
 	}
 
 	uiApp = winui.New(winui.Actions{
-		Port: cfg.Port,
+		Port:        cfg.Port,
+		IsInstalled: isInstalled,
 		OnDenyPIN: func() {
 			authMgr.DenyPending()
 		},
@@ -150,13 +225,37 @@ func main() {
 			authMgr.SetPaused(next)
 			return next
 		},
+		OnInstall: func() {
+			opts := installer.DefaultOptions(cfg.Port)
+			if _, err := installer.Install(opts); err != nil {
+				installer.ShowError("DeskTap Install Failed", err.Error())
+				return
+			}
+			shutdown()
+			uiApp.Quit()
+		},
+		OnUninstall: func() {
+			if !installer.ConfirmUninstall() {
+				return
+			}
+			relaunched, err := installer.Uninstall(config.DataDir())
+			if err != nil {
+				installer.ShowError("DeskTap Uninstall Failed", err.Error())
+				return
+			}
+			if !relaunched {
+				installer.ShowInfo("DeskTap Uninstalled", "DeskTap's autostart task, Private-LAN firewall rule, and installed binary have been removed.")
+			}
+			shutdown()
+			uiApp.Quit()
+		},
 		OnExit: func() {
 			shutdown()
 			uiApp.Quit()
 		},
 	})
 
-	if err := uiApp.Run(*showQRFlag); err != nil {
+	if err := uiApp.Run(autoShowQR); err != nil {
 		log.Printf("WinUI exited with error: %v", err)
 	}
 	shutdown()

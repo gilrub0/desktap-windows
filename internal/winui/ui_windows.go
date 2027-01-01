@@ -77,6 +77,8 @@ const (
 	menuShowQR     = 1002
 	menuDisconnect = 1003
 	menuPause      = 1004
+	menuInstall    = 1006
+	menuUninstall  = 1007
 	menuExit       = 1005
 
 	btnPinDeny   = 2001
@@ -229,11 +231,14 @@ type iconInfo struct {
 
 // Actions connects native Win32 UI commands back to DeskTap's auth & server layer.
 type Actions struct {
-	Port         int
-	OnDenyPIN    func()
-	OnDisconnect func()
+	Port          int
+	IsInstalled   bool
+	OnDenyPIN     func()
+	OnDisconnect  func()
 	OnTogglePause func() bool
-	OnExit       func()
+	OnInstall     func()
+	OnUninstall   func()
+	OnExit        func()
 }
 
 // App manages the Windows system tray icon, non-focus-stealing PIN popup, and QR code window.
@@ -595,6 +600,13 @@ func (a *App) showTrayMenu() {
 	}
 	appendItem(pauseFlags, menuPause, "Pause Remote Input")
 	procAppendMenuW.Call(menu, mfSeparator, 0, 0)
+	if a.actions.IsInstalled {
+		if a.actions.OnUninstall != nil {
+			appendItem(mfString, menuUninstall, "Uninstall DeskTap...")
+		}
+	} else if a.actions.OnInstall != nil {
+		appendItem(mfString, menuInstall, "Install Autostart Service...")
+	}
 	appendItem(mfString, menuExit, "Exit DeskTap")
 
 	var pt point
@@ -734,6 +746,14 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		case menuPause:
 			if app.actions.OnTogglePause != nil {
 				go app.actions.OnTogglePause()
+			}
+		case menuInstall:
+			if app.actions.OnInstall != nil {
+				go app.actions.OnInstall()
+			}
+		case menuUninstall:
+			if app.actions.OnUninstall != nil {
+				go app.actions.OnUninstall()
 			}
 		case menuExit:
 			if app.actions.OnExit != nil {
