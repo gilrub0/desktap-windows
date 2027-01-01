@@ -53,12 +53,13 @@ jobs:
             '3. Scan the **Connect QR Code** (`https://<LAN-IP>:8765`) with your phone on the same Wi-Fi network, accept the local HTTPS certificate once, and enter the 6-digit PIN shown on your PC screen.',
             '',
             '### Highlights',
-            '- Single self-installing Windows binary with built-in local HTTPS (auto-SAN cert + same-port HTTP→HTTPS redirect + downloadable Local Root CA)',
-            '- **Phone Microphone Passthrough**: Low-latency 48kHz PCM over WSS to VB-Audio Virtual Cable (`CABLE Output`), Toggle Mute & Push-to-Talk, live VU meter, noise suppression / echo cancellation / auto-gain, Mic Gain slider, red **Mic LIVE** tray badge, and post-install VB-CABLE installer inside Settings',
-            '- Dynamic 6-digit one-time PIN pairing (non-focus-stealing PC popup, 60s expiry, rate limiting & lockout)',
-            '- Multi-touch trackpad (1-finger move/tap/double-tap-drag, Drag Lock, 2-finger scroll & right-click, 3-finger middle-click)',
-            '- Live & Compose keyboard modes (Unicode/IME/emoji safe, sticky Ctrl/Alt/Shift/Win modifiers, shortcuts, D-pad, F1–F12, volume/media controls)',
-            '- Built-in System Tray Install / Uninstall & Mute Remote Mic controls (`desktap.exe --install` / `--uninstall`)'
+            '- **Manual Self-Updater**: Check GitHub Releases for updates directly from the **Windows System Tray** (`Check for Updates...`) or **Phone Settings** (`DeskTap Updates`) with mandatory SHA-256 verification and clean in-place restart handover (no UAC prompt required).',
+            '- **Refined Mobile UI**: Cleaner top bar with Settings & Exit opposite the PC name, full-width mode tabs, compact Live Type streaming bar with `Home` / `←` / `→` / `End` keys, quick Trackpad return button on Keyboard, and a **Task Manager** (`Ctrl+Shift+Esc`) shortcut in Keys.',
+            '- Single self-installing Windows binary with built-in local HTTPS (auto-SAN cert + same-port HTTP→HTTPS redirect + downloadable Local Root CA), embedded PE version metadata & icon, and AV-safe native `schtasks`/`netsh`/`MoveFileExW` calls.',
+            '- **Phone Microphone Passthrough**: Low-latency 48kHz PCM over WSS to VB-Audio Virtual Cable (`CABLE Output`), Toggle Mute & Push-to-Talk, live VU meter, noise suppression / echo cancellation / auto-gain, Mic Gain slider, red **Mic LIVE** tray badge, and post-install VB-CABLE installer inside Settings.',
+            '- Dynamic 6-digit one-time PIN pairing (non-focus-stealing PC popup, 60s expiry, rate limiting & lockout).',
+            '- Multi-touch trackpad (1-finger move/tap/double-tap-drag, Drag Lock, 2-finger scroll & right-click, 3-finger middle-click).',
+            '- Live & Compose keyboard modes (Unicode/IME/emoji safe, sticky Ctrl/Alt/Shift/Win modifiers, shortcuts, D-pad, F1–F12, volume/media controls).'
           )
           $lines -join "`n" | Set-Content -Encoding utf8 dist/RELEASE_NOTES.md
           gh release create $env:TAG_NAME dist/desktap.exe dist/SHA256SUMS.txt --title "DeskTap $env:TAG_NAME" --notes-file dist/RELEASE_NOTES.md --latest

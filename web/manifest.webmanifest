@@ -1,7 +1,7 @@
 {
   "name": "DeskTap Remote",
   "short_name": "DeskTap",
-  "description": "Phone keyboard and trackpad controller for your PC over local LAN.",
+  "description": "Phone keyboard, media deck, trackpad, and microphone controller for your PC over local LAN.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#0b1120",
