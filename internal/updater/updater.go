@@ -58,6 +58,7 @@ type Updater struct {
 	cfg      Config
 	mu       sync.Mutex
 	applying bool
+	applied  bool
 }
 
 // New returns an Updater initialized with safe defaults.
@@ -276,7 +277,7 @@ func (u *Updater) Check(ctx context.Context) (CheckResult, error) {
 // DownloadAndApply checks for a newer release, verifies SHA-256 and PE header, and swaps the binary in place.
 func (u *Updater) DownloadAndApply(ctx context.Context) (CheckResult, error) {
 	u.mu.Lock()
-	if u.applying {
+	if u.applying || u.applied {
 		u.mu.Unlock()
 		return CheckResult{}, ErrUpdateInProgress
 	}
@@ -304,17 +305,16 @@ func (u *Updater) DownloadAndApply(ctx context.Context) (CheckResult, error) {
 		exePath = resolved
 	}
 
-	var wantSHA256 string
-	if res.ChecksumsURL != "" {
-		sumsText, err := u.fetchText(ctx, res.ChecksumsURL, maxChecksumBytes)
-		if err != nil {
-			return res, fmt.Errorf("download %s: %w", SumsAssetName, err)
-		}
-		var ok bool
-		wantSHA256, ok = ParseSHA256Sums(sumsText, ExeAssetName)
-		if !ok {
-			return res, fmt.Errorf("%s did not contain a valid SHA-256 entry for %s", SumsAssetName, ExeAssetName)
-		}
+	if strings.TrimSpace(res.ChecksumsURL) == "" {
+		return res, fmt.Errorf("release %s is missing %s for SHA-256 verification", res.TagName, SumsAssetName)
+	}
+	sumsText, err := u.fetchText(ctx, res.ChecksumsURL, maxChecksumBytes)
+	if err != nil {
+		return res, fmt.Errorf("download %s: %w", SumsAssetName, err)
+	}
+	wantSHA256, ok := ParseSHA256Sums(sumsText, ExeAssetName)
+	if !ok {
+		return res, fmt.Errorf("%s did not contain a valid SHA-256 entry for %s", SumsAssetName, ExeAssetName)
 	}
 
 	newPath := exePath + ".new"
@@ -324,7 +324,7 @@ func (u *Updater) DownloadAndApply(ctx context.Context) (CheckResult, error) {
 		_ = os.Remove(newPath)
 		return res, err
 	}
-	if wantSHA256 != "" && !strings.EqualFold(gotSHA256, wantSHA256) {
+	if !strings.EqualFold(gotSHA256, wantSHA256) {
 		_ = os.Remove(newPath)
 		return res, fmt.Errorf("SHA-256 mismatch for %s: expected %s, got %s", ExeAssetName, wantSHA256, gotSHA256)
 	}
@@ -333,6 +333,9 @@ func (u *Updater) DownloadAndApply(ctx context.Context) (CheckResult, error) {
 		_ = os.Remove(newPath)
 		return res, fmt.Errorf("replace executable: %w", err)
 	}
+	u.mu.Lock()
+	u.applied = true
+	u.mu.Unlock()
 	return res, nil
 }
 

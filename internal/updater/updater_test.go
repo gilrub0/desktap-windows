@@ -175,19 +175,27 @@ func TestDownloadAndApplySuccessAndCleanup(t *testing.T) {
 
 func TestDownloadAndApplyRejectsBadHashAndNonPE(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		payload []byte
-		sum     string
+		name        string
+		payload     []byte
+		sum         string
+		includeSums bool
 	}{
 		{
-			name:    "bad-sha256",
-			payload: []byte("MZ-tampered-payload"),
-			sum:     "0000000000000000000000000000000000000000000000000000000000000000",
+			name:        "bad-sha256",
+			payload:     []byte("MZ-tampered-payload"),
+			sum:         "0000000000000000000000000000000000000000000000000000000000000000",
+			includeSums: true,
 		},
 		{
-			name:    "missing-mz-header",
-			payload: []byte("<html>not an exe</html>"),
-			sum:     sha256Hex([]byte("<html>not an exe</html>")),
+			name:        "missing-mz-header",
+			payload:     []byte("<html>not an exe</html>"),
+			sum:         sha256Hex([]byte("<html>not an exe</html>")),
+			includeSums: true,
+		},
+		{
+			name:        "missing-checksums-asset",
+			payload:     []byte("MZ-unverified-binary"),
+			includeSums: false,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -201,12 +209,18 @@ func TestDownloadAndApplyRejectsBadHashAndNonPE(t *testing.T) {
 			ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/repos/gilrub0/desktap-windows/releases/latest":
+					assets := []map[string]any{
+						{"name": "desktap.exe", "browser_download_url": ts.URL + "/dl/desktap.exe"},
+					}
+					if tc.includeSums {
+						assets = append(assets, map[string]any{
+							"name":                 "SHA256SUMS.txt",
+							"browser_download_url": ts.URL + "/dl/SHA256SUMS.txt",
+						})
+					}
 					_ = json.NewEncoder(w).Encode(map[string]any{
 						"tag_name": "v1.2.0",
-						"assets": []map[string]any{
-							{"name": "desktap.exe", "browser_download_url": ts.URL + "/dl/desktap.exe"},
-							{"name": "SHA256SUMS.txt", "browser_download_url": ts.URL + "/dl/SHA256SUMS.txt"},
-						},
+						"assets":   assets,
 					})
 				case "/dl/SHA256SUMS.txt":
 					_, _ = fmt.Fprintf(w, "%s  desktap.exe\n", tc.sum)
@@ -232,6 +246,47 @@ func TestDownloadAndApplyRejectsBadHashAndNonPE(t *testing.T) {
 				t.Fatalf("expected temporary .new file to be deleted on failure")
 			}
 		})
+	}
+}
+
+func TestDownloadAndApplyLatchesAfterSuccess(t *testing.T) {
+	dir := t.TempDir()
+	exePath := filepath.Join(dir, "desktap.exe")
+	if err := os.WriteFile(exePath, []byte("MZ-old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("MZ-new")
+	sum := sha256Hex(payload)
+
+	var ts *httptest.Server
+	ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/gilrub0/desktap-windows/releases/latest":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v1.2.0",
+				"assets": []map[string]any{
+					{"name": "desktap.exe", "browser_download_url": ts.URL + "/dl/desktap.exe"},
+					{"name": "SHA256SUMS.txt", "browser_download_url": ts.URL + "/dl/SHA256SUMS.txt"},
+				},
+			})
+		case "/dl/SHA256SUMS.txt":
+			_, _ = fmt.Fprintf(w, "%s  desktap.exe\n", sum)
+		case "/dl/desktap.exe":
+			_, _ = w.Write(payload)
+		}
+	}))
+	defer ts.Close()
+
+	upd := New(Config{
+		CurrentVersion: "1.1.1",
+		APIBase:        ts.URL,
+		ExecutablePath: func() (string, error) { return exePath, nil },
+	})
+	if _, err := upd.DownloadAndApply(context.Background()); err != nil {
+		t.Fatalf("first DownloadAndApply failed: %v", err)
+	}
+	if _, err := upd.DownloadAndApply(context.Background()); !errors.Is(err, ErrUpdateInProgress) {
+		t.Fatalf("expected ErrUpdateInProgress after swap succeeded, got %v", err)
 	}
 }
 
