@@ -3,42 +3,57 @@
 package installer
 
 import (
+	"encoding/xml"
 	"strings"
 	"testing"
 )
 
-func TestBuildInstallArgsAndPowerShell(t *testing.T) {
+func TestBuildInstallArgsAndTaskXML(t *testing.T) {
 	opts := Options{
-		Port:       8765,
-		TargetDir:  `C:\Users\Test User\AppData\Local\DeskTap`,
-		TargetUser: `PC\Test User`,
-		NoLaunch:   true,
+		Port:           8765,
+		TargetDir:      `C:\Users\Test User\AppData\Local\DeskTap`,
+		TargetUser:     `PC\Test User`,
+		NoLaunch:       true,
+		InstallVBCable: true,
 	}
 	args := BuildInstallArgs(opts)
 	joined := joinWinArgs(args)
-	if !strings.Contains(joined, "--install") || !strings.Contains(joined, "--port 8765") || !strings.Contains(joined, "--no-launch") {
-		t.Fatalf("unexpected joined args: %s", joined)
+	for _, want := range []string{"--install", "--port 8765", "--no-launch", "--with-vbcable"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected %q in joined args: %s", want, joined)
+		}
 	}
 	if !strings.Contains(joined, `"C:\Users\Test User\AppData\Local\DeskTap"`) {
 		t.Fatalf("expected quoted TargetDir in args: %s", joined)
 	}
 
-	ps := buildInstallPowerShell(`C:\Users\O'Brien\DeskTap\desktap.exe`, `C:\Users\O'Brien\DeskTap`, `PC\O'Brien`, 8765, true)
-	if !strings.Contains(ps, `O''Brien`) {
-		t.Fatalf("expected single quotes escaped in PowerShell script")
+	taskXML := buildTaskXML(`C:\Users\A&B\DeskTap\desktap.exe`, `C:\Users\A&B\DeskTap`, `PC\A&B`, 8765)
+	if !strings.Contains(taskXML, `A&amp;B`) {
+		t.Fatalf("expected XML-escaped ampersand in task XML")
 	}
-	if !strings.Contains(ps, `--autostart --port $port`) {
-		t.Fatalf("expected --autostart flag in scheduled task argument")
+	if !strings.Contains(taskXML, `<RunLevel>HighestAvailable</RunLevel>`) {
+		t.Fatalf("expected HighestAvailable RunLevel in task XML")
 	}
-	if !strings.Contains(ps, `-Profile Private`) {
-		t.Fatalf("expected Private firewall profile")
+	if !strings.Contains(taskXML, `<Arguments>--autostart --port 8765</Arguments>`) {
+		t.Fatalf("expected --autostart --port 8765 in task XML")
+	}
+	// Verify the XML parses cleanly (replace UTF-16 header with UTF-8 for in-memory Go xml.Unmarshal)
+	var parsed any
+	utf8XML := strings.Replace(taskXML, `encoding="UTF-16"`, `encoding="UTF-8"`, 1)
+	if err := xml.Unmarshal([]byte(utf8XML), &parsed); err != nil {
+		t.Fatalf("generated task XML is invalid: %v", err)
 	}
 }
 
-func TestEncodeUTF16LEBase64(t *testing.T) {
-	// "hi" in UTF-16LE is 0x68 0x00 0x69 0x00 -> base64 "aABpAA=="
-	got := encodeUTF16LEBase64("hi")
-	if got != "aABpAA==" {
-		t.Fatalf("encodeUTF16LEBase64(\"hi\") = %q, want \"aABpAA==\"", got)
+func TestEncodeUTF16LEWithBOM(t *testing.T) {
+	got := encodeUTF16LEWithBOM("hi")
+	want := []byte{0xFF, 0xFE, 'h', 0x00, 'i', 0x00}
+	if len(got) != len(want) {
+		t.Fatalf("len = %d, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("byte[%d] = 0x%X, want 0x%X", i, got[i], want[i])
+		}
 	}
 }

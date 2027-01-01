@@ -34,8 +34,9 @@ jobs:
           GOOS: windows
           GOARCH: amd64
         run: |
+          go run github.com/tc-hib/go-winres@v0.3.3 make --in cmd/desktap/winres/winres.json --out cmd/desktap/rsrc --arch amd64
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          go build -trimpath -ldflags="-s -w -H=windowsgui" -o dist/desktap.exe ./cmd/desktap
+          go build -trimpath -ldflags="-H=windowsgui" -o dist/desktap.exe ./cmd/desktap
           $hash = (Get-FileHash -Algorithm SHA256 dist/desktap.exe).Hash.ToLowerInvariant()
           "$hash  desktap.exe" | Set-Content -NoNewline -Encoding ascii dist/SHA256SUMS.txt
 

@@ -21,7 +21,7 @@ import (
 	"desktap/internal/netinfo"
 )
 
-const AppVersion = "1.1.0"
+const AppVersion = "1.1.1"
 
 // Options configures optional capabilities on DeskTap's HTTP/WebSocket Server.
 type Options struct {

@@ -4,6 +4,7 @@ bin/
 *.dll
 *.so
 *.dylib
+*.syso
 *.test
 *.out
 

@@ -4,7 +4,7 @@ package installer
 
 import (
 	"bytes"
-	"encoding/base64"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"os"
@@ -23,32 +23,35 @@ const (
 	TaskName         = "DeskTapHost"
 	FirewallRuleName = "DeskTap LAN Host"
 
-	mbOK          = 0x00000000
-	mbYesNo       = 0x00000004
-	mbYesNoCancel = 0x00000003
-	mbIconError   = 0x00000010
+	mbOK           = 0x00000000
+	mbYesNo        = 0x00000004
+	mbYesNoCancel  = 0x00000003
+	mbIconError    = 0x00000010
 	mbIconQuestion = 0x00000020
-	mbIconWarning = 0x00000030
-	mbIconInfo    = 0x00000040
-	mbSetFg       = 0x00010000
+	mbIconWarning  = 0x00000030
+	mbIconInfo     = 0x00000040
+	mbSetFg        = 0x00010000
 
 	idYes    = 6
 	idNo     = 7
 	idCancel = 2
 
-	tokenQuery        = 0x0008
-	tokenElevationCls = 20
-	createNoWindow    = 0x08000000
+	tokenQuery              = 0x0008
+	tokenElevationCls       = 20
+	createNoWindow          = 0x08000000
+	movefileDelayUntilReboot = 0x00000004
 )
 
 var (
 	advapi32                = syscall.NewLazyDLL("advapi32.dll")
 	shell32                 = syscall.NewLazyDLL("shell32.dll")
 	user32                  = syscall.NewLazyDLL("user32.dll")
+	kernel32Inst            = syscall.NewLazyDLL("kernel32.dll")
 	procOpenProcessToken    = advapi32.NewProc("OpenProcessToken")
 	procGetTokenInformation = advapi32.NewProc("GetTokenInformation")
 	procShellExecuteW       = shell32.NewProc("ShellExecuteW")
 	procMessageBoxW         = user32.NewProc("MessageBoxW")
+	procMoveFileExW         = kernel32Inst.NewProc("MoveFileExW")
 )
 
 // Choice represents the user's answer to the first-run setup prompt.
@@ -142,7 +145,7 @@ func IsElevated() bool {
 	return r != 0 && elevation != 0
 }
 
-// PromptFirstRun asks a user who double-clicked a standalone desktap.exe whether to install or run portably.
+// PromptFirstRun is a fallback MessageBox prompt if the native setup dialog cannot open.
 func PromptFirstRun() Choice {
 	title := "DeskTap Setup"
 	body := "Install DeskTap to start automatically with Windows? (Recommended)\n\n" +
@@ -241,9 +244,9 @@ func BuildUninstallArgs(targetDir string) []string {
 	return args
 }
 
-// Install installs DeskTap into TargetDir, registers the elevated logon task, configures
-// the Private-LAN firewall rule, and launches DeskTap showing the Connect QR window.
-// If not elevated, it triggers UAC elevation and returns (true, nil).
+// Install installs DeskTap into TargetDir, registers the elevated logon task via schtasks.exe,
+// configures the Private-LAN firewall rule via netsh.exe, optionally installs VB-CABLE,
+// and launches DeskTap showing the Connect QR window.
 func Install(opts Options) (elevatedRelaunch bool, err error) {
 	if opts.Port <= 0 {
 		opts.Port = config.Default().Port
@@ -281,10 +284,12 @@ func Install(opts Options) (elevatedRelaunch bool, err error) {
 		}
 	}
 
-	// Register elevated Scheduled Task + Private-LAN Windows Firewall rule via hidden PowerShell
-	psScript := buildInstallPowerShell(targetExe, opts.TargetDir, opts.TargetUser, opts.Port, !opts.NoLaunch)
-	if out, err := runHiddenPowerShell(psScript); err != nil {
-		return false, fmt.Errorf("service registration failed: %w\n%s", err, strings.TrimSpace(out))
+	if err := registerScheduledTask(targetExe, opts.TargetDir, opts.TargetUser, opts.Port); err != nil {
+		return false, err
+	}
+
+	if err := configureFirewallRule(targetExe, opts.Port); err != nil {
+		return false, err
 	}
 
 	if opts.InstallVBCable {
@@ -294,7 +299,7 @@ func Install(opts Options) (elevatedRelaunch bool, err error) {
 	}
 
 	if !opts.NoLaunch {
-		// Give the Scheduled Task instance a moment to initialize its tray window, then pop open QR
+		_, _ = runHidden("schtasks.exe", "/Run", "/TN", TaskName)
 		time.Sleep(900 * time.Millisecond)
 		cmd := exec.Command(targetExe, "--show-qr")
 		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
@@ -305,7 +310,6 @@ func Install(opts Options) (elevatedRelaunch bool, err error) {
 }
 
 // Uninstall stops DeskTap, removes the Scheduled Task and Windows Firewall rule, and deletes the installed binary.
-// If not elevated, it triggers UAC elevation and returns (true, nil).
 func Uninstall(targetDir string) (elevatedRelaunch bool, err error) {
 	if targetDir == "" {
 		targetDir = config.DataDir()
@@ -321,15 +325,13 @@ func Uninstall(targetDir string) (elevatedRelaunch bool, err error) {
 	stopOtherInstances(os.Getpid())
 	time.Sleep(300 * time.Millisecond)
 
-	psScript := buildUninstallPowerShell()
-	if out, err := runHiddenPowerShell(psScript); err != nil {
-		return false, fmt.Errorf("uninstall failed: %w\n%s", err, strings.TrimSpace(out))
-	}
+	_, _ = runHidden("schtasks.exe", "/Delete", "/TN", TaskName, "/F")
+	_, _ = runHidden("netsh.exe", "advfirewall", "firewall", "delete", "rule", "name="+FirewallRuleName)
 
-	// Delete the installed binary (use delayed self-delete if we are running from it)
+	// Delete the installed binary (or schedule clean removal on next reboot via standard Win32 MoveFileExW)
 	srcExe, _ := os.Executable()
 	if strings.EqualFold(filepath.Clean(srcExe), filepath.Clean(targetExe)) {
-		scheduleSelfDelete(targetExe)
+		scheduleDeleteOnReboot(targetExe)
 	} else {
 		_ = os.Remove(targetExe)
 	}
@@ -338,62 +340,119 @@ func Uninstall(targetDir string) (elevatedRelaunch bool, err error) {
 }
 
 func stopOtherInstances(selfPID int) {
-	script := fmt.Sprintf(
-		`Get-Process -Name 'desktap' -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne %d } | Stop-Process -Force -ErrorAction SilentlyContinue`,
-		selfPID,
+	_, _ = runHidden("taskkill.exe", "/F", "/FI", fmt.Sprintf("PID ne %d", selfPID), "/IM", "desktap.exe")
+}
+
+func registerScheduledTask(targetExe, targetDir, targetUser string, port int) error {
+	xmlContent := buildTaskXML(targetExe, targetDir, targetUser, port)
+	tmpFile, err := os.CreateTemp("", "desktap-task-*.xml")
+	if err != nil {
+		return fmt.Errorf("create task xml: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	defer os.Remove(tmpPath)
+
+	// Windows Task Scheduler XML expects UTF-16 LE with BOM
+	u16 := encodeUTF16LEWithBOM(xmlContent)
+	if _, err := tmpFile.Write(u16); err != nil {
+		tmpFile.Close()
+		return fmt.Errorf("write task xml: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+
+	out, err := runHidden("schtasks.exe", "/Create", "/TN", TaskName, "/XML", tmpPath, "/F")
+	if err != nil {
+		return fmt.Errorf("register scheduled task failed: %w\n%s", err, strings.TrimSpace(out))
+	}
+	return nil
+}
+
+func buildTaskXML(targetExe, targetDir, targetUser string, port int) string {
+	esc := func(s string) string {
+		var buf bytes.Buffer
+		_ = xml.EscapeText(&buf, []byte(s))
+		return buf.String()
+	}
+	userBlock := ""
+	principalUser := ""
+	if strings.TrimSpace(targetUser) != "" {
+		userBlock = fmt.Sprintf("\n      <UserId>%s</UserId>", esc(targetUser))
+		principalUser = fmt.Sprintf("\n      <UserId>%s</UserId>", esc(targetUser))
+	}
+	args := fmt.Sprintf("--autostart --port %d", port)
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>DeskTap elevated LAN keyboard, trackpad, and microphone host (starts automatically at Windows login).</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>%s
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">%s
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>3</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>%s</Command>
+      <Arguments>%s</Arguments>
+      <WorkingDirectory>%s</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+`, userBlock, principalUser, esc(targetExe), esc(args), esc(targetDir))
+}
+
+func configureFirewallRule(targetExe string, port int) error {
+	_, _ = runHidden("netsh.exe", "advfirewall", "firewall", "delete", "rule", "name="+FirewallRuleName)
+	out, err := runHidden(
+		"netsh.exe", "advfirewall", "firewall", "add", "rule",
+		"name="+FirewallRuleName,
+		"dir=in",
+		"action=allow",
+		"protocol=TCP",
+		fmt.Sprintf("localport=%d", port),
+		"program="+targetExe,
+		"profile=private",
+		"description=Allow phone devices on Private LAN networks to reach DeskTap.",
 	)
-	_, _ = runHiddenPowerShell(script)
-}
-
-func buildInstallPowerShell(targetExe, targetDir, targetUser string, port int, startTask bool) string {
-	esc := func(s string) string { return strings.ReplaceAll(s, "'", "''") }
-	startLine := ""
-	if startTask {
-		startLine = fmt.Sprintf("Start-ScheduledTask -TaskName '%s'\n", esc(TaskName))
+	if err != nil {
+		return fmt.Errorf("configure firewall rule failed: %w\n%s", err, strings.TrimSpace(out))
 	}
-	userExpr := fmt.Sprintf("'%s'", esc(targetUser))
-	if strings.TrimSpace(targetUser) == "" {
-		userExpr = "[System.Security.Principal.WindowsIdentity]::GetCurrent().Name"
-	}
-
-	return fmt.Sprintf(`$ErrorActionPreference = 'Stop'
-$targetExe = '%s'
-$targetDir = '%s'
-$taskName = '%s'
-$fwName = '%s'
-$port = %d
-$user = %s
-
-$action = New-ScheduledTaskAction -Execute $targetExe -Argument "--autostart --port $port" -WorkingDirectory $targetDir
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
-$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-
-if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
-  Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
-}
-Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'DeskTap elevated LAN keyboard & trackpad host (starts automatically at Windows login).' | Out-Null
-
-Get-NetFirewallRule -DisplayName $fwName -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
-New-NetFirewallRule -DisplayName $fwName -Direction Inbound -Action Allow -Protocol TCP -LocalPort $port -Program $targetExe -Profile Private -Description 'Allow phone devices on Private LAN networks to reach DeskTap.' | Out-Null
-%s`, esc(targetExe), esc(targetDir), esc(TaskName), esc(FirewallRuleName), port, userExpr, startLine)
+	return nil
 }
 
-func buildUninstallPowerShell() string {
-	esc := func(s string) string { return strings.ReplaceAll(s, "'", "''") }
-	return fmt.Sprintf(`$ErrorActionPreference = 'Stop'
-$taskName = '%s'
-$fwName = '%s'
-if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
-  Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
-}
-Get-NetFirewallRule -DisplayName $fwName -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
-`, esc(TaskName), esc(FirewallRuleName))
-}
-
-func runHiddenPowerShell(script string) (string, error) {
-	encoded := encodeUTF16LEBase64(script)
-	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded)
+func runHidden(bin string, args ...string) (string, error) {
+	cmd := exec.Command(bin, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
@@ -402,22 +461,24 @@ func runHiddenPowerShell(script string) (string, error) {
 	return buf.String(), err
 }
 
-func encodeUTF16LEBase64(s string) string {
+func encodeUTF16LEWithBOM(s string) []byte {
 	u16 := utf16.Encode([]rune(s))
-	raw := make([]byte, len(u16)*2)
+	out := make([]byte, 2+len(u16)*2)
+	out[0] = 0xFF
+	out[1] = 0xFE
 	for i, v := range u16 {
-		raw[i*2] = byte(v)
-		raw[i*2+1] = byte(v >> 8)
+		out[2+i*2] = byte(v)
+		out[2+i*2+1] = byte(v >> 8)
 	}
-	return base64.StdEncoding.EncodeToString(raw)
+	return out
 }
 
-func scheduleSelfDelete(targetExe string) {
-	escaped := strings.ReplaceAll(targetExe, `"`, `""`)
-	cmdLine := fmt.Sprintf(`timeout /t 2 /nobreak >nul & del /f /q "%s"`, escaped)
-	cmd := exec.Command("cmd.exe", "/C", cmdLine)
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
-	_ = cmd.Start()
+func scheduleDeleteOnReboot(targetExe string) {
+	p, err := syscall.UTF16PtrFromString(targetExe)
+	if err != nil {
+		return
+	}
+	procMoveFileExW.Call(uintptr(unsafe.Pointer(p)), 0, movefileDelayUntilReboot)
 }
 
 func copyFile(src, dst string) error {
