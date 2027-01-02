@@ -52,6 +52,8 @@
     },
     micStreaming: false,
     micStarting: false,
+    micSessionGen: 0,
+    pttHeld: false,
     micCtx: null,
     micStream: null,
     micNode: null,
@@ -562,6 +564,12 @@
     e.stopPropagation();
     setMode('keyboard');
   });
+
+  if (quickTrackpadBtn) {
+    quickTrackpadBtn.addEventListener('click', () => {
+      setMode('trackpad');
+    });
+  }
 
   // ---------- Trackpad Gesture Engine ----------
   let hudTimer = null;
@@ -1136,6 +1144,7 @@
 
   async function startMic() {
     if (state.micStreaming || state.micStarting) return;
+    if (settings.micMode === 'ptt' && !state.pttHeld) return;
     if (!state.audioStatus.vbcableInstalled) {
       showMicError('Install VB-CABLE in Settings first.');
       return;
@@ -1145,9 +1154,14 @@
       return;
     }
     showMicError('');
+    const gen = ++state.micSessionGen;
+    const isCanceled = () => gen !== state.micSessionGen || (settings.micMode === 'ptt' && !state.pttHeld);
+    let stream = null;
+    let ctx = null;
+    let workletURL = null;
     state.micStarting = true;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
+      stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
           noiseSuppression: !!settings.micNoiseSuppression,
@@ -1156,16 +1170,24 @@
         },
         video: false,
       });
+      if (isCanceled()) {
+        try { stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+        return;
+      }
 
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      const ctx = new AudioCtx({ sampleRate: 48000, latencyHint: 'interactive' });
+      ctx = new AudioCtx({ sampleRate: 48000, latencyHint: 'interactive' });
       if (ctx.state === 'suspended') {
         await ctx.resume();
+        if (isCanceled()) {
+          try { stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+          try { ctx.close(); } catch (_) {}
+          return;
+        }
       }
       const source = ctx.createMediaStreamSource(stream);
 
       let node = null;
-      let workletURL = null;
       if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
         const workletCode = `
           class DeskTapMicProcessor extends AudioWorkletProcessor {
@@ -1196,6 +1218,12 @@
         `;
         workletURL = URL.createObjectURL(new Blob([workletCode], { type: 'application/javascript' }));
         await ctx.audioWorklet.addModule(workletURL);
+        if (isCanceled()) {
+          try { stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+          try { ctx.close(); } catch (_) {}
+          try { URL.revokeObjectURL(workletURL); } catch (_) {}
+          return;
+        }
         node = new AudioWorkletNode(ctx, 'desktap-mic-processor');
         node.port.onmessage = (ev) => sendPCMChunk(ev.data);
         source.connect(node);
@@ -1213,6 +1241,17 @@
         node = sp;
       }
 
+      if (isCanceled()) {
+        try { node.disconnect(); } catch (_) {}
+        try { source.disconnect(); } catch (_) {}
+        try { stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+        try { ctx.close(); } catch (_) {}
+        if (workletURL) {
+          try { URL.revokeObjectURL(workletURL); } catch (_) {}
+        }
+        return;
+      }
+
       state.micCtx = ctx;
       state.micStream = stream;
       state.micNode = node;
@@ -1222,14 +1261,29 @@
       sendRaw({ type: 'mic_start', sampleRate: Math.round(ctx.sampleRate) });
       updateMicUI();
     } catch (err) {
-      stopMic(false);
-      showMicError(err && err.message ? `Microphone error: ${err.message}` : 'Microphone permission denied.');
+      if (stream) {
+        try { stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+      }
+      if (ctx) {
+        try { ctx.close(); } catch (_) {}
+      }
+      if (workletURL) {
+        try { URL.revokeObjectURL(workletURL); } catch (_) {}
+      }
+      if (gen === state.micSessionGen) {
+        stopMic(false);
+        showMicError(err && err.message ? `Microphone error: ${err.message}` : 'Microphone permission denied.');
+      }
     } finally {
-      state.micStarting = false;
+      if (gen === state.micSessionGen) {
+        state.micStarting = false;
+      }
     }
   }
 
   function stopMic(notifyServer = true) {
+    state.micSessionGen++;
+    state.micStarting = false;
     const wasStreaming = state.micStreaming;
     state.micStreaming = false;
     if (state.micNode) {
@@ -1263,32 +1317,33 @@
       settings.micMode = mode;
       saveSettings();
       const isPtt = mode === 'ptt';
+      state.pttHeld = false;
       micModeToggle.classList.toggle('is-active', !isPtt);
       micModeToggle.setAttribute('aria-pressed', String(!isPtt));
       micModePtt.classList.toggle('is-active', isPtt);
       micModePtt.setAttribute('aria-pressed', String(isPtt));
-      if (state.micStreaming) stopMic(true);
+      if (state.micStreaming || state.micStarting) stopMic(true);
       updateMicUI();
     };
     micModeToggle.addEventListener('click', () => applyMicMode('toggle'));
     micModePtt.addEventListener('click', () => applyMicMode('ptt'));
 
     // Toggle vs Push-to-Talk interactions on the big mic orb
-    let pttActive = false;
     micMainBtn.addEventListener('pointerdown', (e) => {
       if (settings.micMode !== 'ptt') return;
       e.preventDefault();
-      pttActive = true;
+      state.pttHeld = true;
       try { micMainBtn.setPointerCapture(e.pointerId); } catch (_) {}
       startMic();
     });
     const endPtt = () => {
-      if (!pttActive) return;
-      pttActive = false;
+      if (!state.pttHeld) return;
+      state.pttHeld = false;
       stopMic(true);
     };
     micMainBtn.addEventListener('pointerup', endPtt);
     micMainBtn.addEventListener('pointercancel', endPtt);
+    micMainBtn.addEventListener('lostpointercapture', endPtt);
     micMainBtn.addEventListener('click', () => {
       if (settings.micMode !== 'toggle') return;
       if (state.micStreaming) {
@@ -1530,7 +1585,8 @@
   document.addEventListener('visibilitychange', () => {
     if (document.hidden && state.wsReady) {
       sendRaw({ type: 'release_all' });
-      if (state.micStreaming && settings.micMode === 'ptt') {
+      if (settings.micMode === 'ptt' && (state.pttHeld || state.micStreaming || state.micStarting)) {
+        state.pttHeld = false;
         stopMic(true);
       }
     }
