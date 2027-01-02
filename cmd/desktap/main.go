@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"sync"
@@ -297,6 +298,7 @@ func main() {
 		},
 		Updater:            upd,
 		OnRestartForUpdate: restartForUpdate,
+		OnPowerAction:      executePowerAction,
 	})
 
 	go authMgr.StartReaper(stopReaper)
@@ -334,6 +336,7 @@ func main() {
 	var trayUpdateMu sync.Mutex
 	uiApp = winui.New(winui.Actions{
 		Port:             cfg.Port,
+		Version:          server.AppVersion,
 		IsInstalled:      isInstalled,
 		VBCableInstalled: initialAudio.VBCableInstalled,
 		OnDenyPIN: func() {
@@ -442,4 +445,21 @@ func main() {
 		log.Printf("WinUI exited with error: %v", err)
 	}
 	shutdown()
+}
+
+func executePowerAction(action string) error {
+	const createNoWindow = 0x08000000
+	var args []string
+	switch action {
+	case "shutdown":
+		args = []string{"/s", "/t", "1"}
+	case "restart":
+		args = []string{"/r", "/t", "1"}
+	default:
+		return fmt.Errorf("unsupported power action: %q", action)
+	}
+	log.Printf("[DeskTap] Executing power action: %s", action)
+	cmd := exec.Command("shutdown.exe", args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
+	return cmd.Start()
 }

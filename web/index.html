@@ -94,19 +94,25 @@
 
     <!-- Trackpad Panel -->
     <section id="panel-trackpad" class="panel trackpad-panel" aria-label="Trackpad">
-      <div id="trackpad-surface" class="trackpad-surface" role="application" aria-label="Touch trackpad area" tabindex="0">
-        <div class="trackpad-hint" id="trackpad-hint">
-          <p><strong>1 finger</strong> move · tap click</p>
-          <p><strong>2 fingers</strong> scroll · tap right-click</p>
-          <p><strong>3 fingers</strong> tap middle-click</p>
+      <div class="trackpad-row">
+        <div id="trackpad-surface" class="trackpad-surface" role="application" aria-label="Touch trackpad area" tabindex="0">
+          <div class="trackpad-hint" id="trackpad-hint">
+            <p><strong>1 finger</strong> move · tap click</p>
+            <p><strong>2 fingers</strong> scroll · tap right-click</p>
+            <p><strong>3 fingers</strong> tap middle-click</p>
+          </div>
+          <span id="gesture-hud" class="gesture-hud" aria-live="polite"></span>
+          <button type="button" id="quick-kbd-btn" class="fab-kbd" aria-label="Switch to keyboard" title="Open Keyboard">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="4" width="20" height="16" rx="2"></rect>
+              <path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10"></path>
+            </svg>
+          </button>
         </div>
-        <span id="gesture-hud" class="gesture-hud" aria-live="polite"></span>
-        <button type="button" id="quick-kbd-btn" class="fab-kbd" aria-label="Switch to keyboard" title="Open Keyboard">
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="2" y="4" width="20" height="16" rx="2"></rect>
-            <path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10"></path>
-          </svg>
-        </button>
+
+        <div id="trackpad-scrollbar" class="trackpad-scrollbar" role="application" aria-label="Trackpad scroll bar" title="Drag up or down to scroll">
+          <div id="trackpad-scroll-thumb" class="trackpad-scroll-thumb" aria-hidden="true"></div>
+        </div>
       </div>
 
       <div class="mouse-buttons">
@@ -268,6 +274,9 @@
         <h2>System</h2>
         <div class="system-grid">
           <button type="button" class="pad-key" data-combo="ctrl+shift+escape" aria-label="Open Task Manager">Task Manager</button>
+          <button type="button" class="pad-key pad-key-warn" data-confirm-action="kill_window" aria-label="Close or kill active window (Alt+F4)">Kill App (Alt+F4)</button>
+          <button type="button" class="pad-key pad-key-warn" data-confirm-action="restart" aria-label="Restart PC">Restart PC</button>
+          <button type="button" class="pad-key pad-key-danger" data-confirm-action="shutdown" aria-label="Shutdown PC">Shutdown PC</button>
         </div>
       </div>
     </section>
@@ -366,6 +375,11 @@
         <span>Tap trackpad to click</span>
       </label>
 
+      <label class="toggle-row">
+        <input id="opt-show-scrollbar" type="checkbox" checked>
+        <span>Show scrollbar on right side of trackpad</span>
+      </label>
+
       <div class="setting-row">
         <label for="opt-theme">Appearance</label>
         <select id="opt-theme" class="select-control">
@@ -393,8 +407,15 @@
 
       <div class="setting-row">
         <div class="setting-label-row">
+          <span>Version</span>
+          <span id="app-version-badge" class="driver-badge">v1.3.0</span>
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-label-row">
           <span>DeskTap Updates</span>
-          <span id="update-badge" class="driver-badge">v1.2.2</span>
+          <span id="update-badge" class="driver-badge">v1.3.0</span>
         </div>
         <p id="update-desc" class="muted">
           Check GitHub Releases for a newer DeskTap version on your PC.
@@ -416,6 +437,23 @@
 
     <div class="dialog-footer">
       <button type="button" id="settings-done-btn" class="btn btn-primary">Done</button>
+    </div>
+  </dialog>
+
+  <!-- Native Confirmation Modal Dialog -->
+  <dialog id="confirm-dialog" class="settings-dialog confirm-dialog" closedby="any" aria-labelledby="confirm-title" aria-describedby="confirm-message">
+    <div class="dialog-header">
+      <h2 id="confirm-title">Are you sure?</h2>
+      <button type="button" id="close-confirm-btn" class="icon-btn" aria-label="Cancel">✕</button>
+    </div>
+
+    <div class="settings-body">
+      <p id="confirm-message" class="confirm-message"></p>
+    </div>
+
+    <div class="dialog-footer confirm-footer">
+      <button type="button" id="confirm-cancel-btn" class="btn btn-secondary">Cancel</button>
+      <button type="button" id="confirm-ok-btn" class="btn btn-danger">Confirm</button>
     </div>
   </dialog>
 

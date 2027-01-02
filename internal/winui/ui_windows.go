@@ -235,6 +235,7 @@ type iconInfo struct {
 // Actions connects native Win32 UI commands back to DeskTap's auth & server layer.
 type Actions struct {
 	Port             int
+	Version          string
 	IsInstalled      bool
 	VBCableInstalled bool
 	OnDenyPIN        func()
@@ -665,6 +666,9 @@ func (a *App) showTrayMenu() {
 		}
 	} else if a.actions.OnInstall != nil {
 		appendItem(mfString, menuInstall, "Install Autostart Service...")
+	}
+	if a.actions.Version != "" {
+		appendItem(mfString|mfGrayed, 0, fmt.Sprintf("Version: v%s", a.actions.Version))
 	}
 	appendItem(mfString, menuExit, "Exit DeskTap")
 

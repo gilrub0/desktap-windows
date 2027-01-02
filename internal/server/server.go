@@ -23,7 +23,7 @@ import (
 	"desktap/internal/updater"
 )
 
-const AppVersion = "1.2.2"
+const AppVersion = "1.3.0"
 
 // Options configures optional capabilities on DeskTap's HTTP/WebSocket Server.
 type Options struct {
@@ -33,6 +33,7 @@ type Options struct {
 	OnInstallVBCable   func() error
 	Updater            *updater.Updater
 	OnRestartForUpdate func(newVersion string)
+	OnPowerAction      func(action string) error
 }
 
 // Server exposes DeskTap's embedded PWA, pairing REST endpoints, audio status, and input/mic WebSocket.
@@ -46,6 +47,7 @@ type Server struct {
 	onInstallVBCable   func() error
 	updater            *updater.Updater
 	onRestartForUpdate func(newVersion string)
+	onPowerAction      func(action string) error
 	webFS              fs.FS
 	hostName           string
 	mux                *http.ServeMux
@@ -90,6 +92,7 @@ func New(cfg config.Config, authMgr *auth.Manager, ctrl input.Controller, webFS 
 		onInstallVBCable:   opt.OnInstallVBCable,
 		updater:            opt.Updater,
 		onRestartForUpdate: opt.OnRestartForUpdate,
+		onPowerAction:      opt.OnPowerAction,
 		webFS:              webFS,
 		hostName:           hostName,
 		mux:                http.NewServeMux(),
@@ -184,6 +187,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/audio/install-vbcable", s.handleInstallVBCable)
 	s.mux.HandleFunc("/api/update/check", s.handleUpdateCheck)
 	s.mux.HandleFunc("/api/update/apply", s.handleUpdateApply)
+	s.mux.HandleFunc("/api/system/power", s.handleSystemPower)
 	s.mux.HandleFunc("/api/session/request", s.handleSessionRequest)
 	s.mux.HandleFunc("/api/session/verify", s.handleSessionVerify)
 	s.mux.HandleFunc("/api/session/logout", s.handleSessionLogout)
@@ -400,6 +404,42 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 		"updated":           true,
 		"restartingVersion": res.LatestVersion,
 	})
+}
+
+func (s *Server) handleSystemPower(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAuthHeader(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "authentication required"})
+		return
+	}
+	if s.authMgr.IsPaused() {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "remote input is paused on the PC"})
+		return
+	}
+	if s.onPowerAction == nil {
+		writeJSON(w, http.StatusNotImplemented, map[string]any{"error": "power actions unavailable on this host"})
+		return
+	}
+	var body struct {
+		Action string `json:"action"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
+		return
+	}
+	action := strings.ToLower(strings.TrimSpace(body.Action))
+	if action != "shutdown" && action != "restart" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "unsupported power action"})
+		return
+	}
+	if err := s.onPowerAction(action); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "action": action})
 }
 
 func (s *Server) handleSessionRequest(w http.ResponseWriter, r *http.Request) {

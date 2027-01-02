@@ -9,6 +9,7 @@
     scrollSpeed: 1.4,
     naturalScroll: true,
     tapToClick: true,
+    showScrollbar: true,
     theme: 'system',
     micGain: 1.0,
     micNoiseSuppression: true,
@@ -84,6 +85,8 @@
   const settingsDoneBtn = $('settings-done-btn');
 
   const trackpadSurface = $('trackpad-surface');
+  const trackpadScrollbar = $('trackpad-scrollbar');
+  const trackpadScrollThumb = $('trackpad-scroll-thumb');
   const trackpadHint = $('trackpad-hint');
   const gestureHud = $('gesture-hud');
   const quickKbdBtn = $('quick-kbd-btn');
@@ -110,7 +113,15 @@
   const optScrollVal = $('opt-scroll-val');
   const optNaturalScroll = $('opt-natural-scroll');
   const optTapClick = $('opt-tap-click');
+  const optShowScrollbar = $('opt-show-scrollbar');
   const optTheme = $('opt-theme');
+
+  const confirmDialog = $('confirm-dialog');
+  const confirmTitle = $('confirm-title');
+  const confirmMessage = $('confirm-message');
+  const closeConfirmBtn = $('close-confirm-btn');
+  const confirmCancelBtn = $('confirm-cancel-btn');
+  const confirmOkBtn = $('confirm-ok-btn');
 
   const tabMic = $('tab-mic');
   const micModeToggle = $('mic-mode-toggle');
@@ -131,6 +142,7 @@
   const vbcableDesc = $('vbcable-desc');
   const installVbcableBtn = $('install-vbcable-btn');
   const recheckVbcableBtn = $('recheck-vbcable-btn');
+  const appVersionBadge = $('app-version-badge');
   const updateBadge = $('update-badge');
   const updateDesc = $('update-desc');
   const checkUpdateBtn = $('check-update-btn');
@@ -158,14 +170,22 @@
     }
   }
 
+  function applyScrollbarVisibility(show) {
+    if (trackpadScrollbar) {
+      trackpadScrollbar.hidden = !show;
+    }
+  }
+
   function initSettingsUI() {
     applyTheme(settings.theme);
+    applyScrollbarVisibility(settings.showScrollbar);
     optSensitivity.value = String(settings.sensitivity);
     optSensitivityVal.textContent = `${settings.sensitivity.toFixed(1)}x`;
     optScroll.value = String(settings.scrollSpeed);
     optScrollVal.textContent = `${settings.scrollSpeed.toFixed(1)}x`;
     optNaturalScroll.checked = !!settings.naturalScroll;
     optTapClick.checked = !!settings.tapToClick;
+    if (optShowScrollbar) optShowScrollbar.checked = !!settings.showScrollbar;
     optTheme.value = settings.theme;
 
     optSensitivity.addEventListener('input', () => {
@@ -186,6 +206,13 @@
       settings.tapToClick = optTapClick.checked;
       saveSettings();
     });
+    if (optShowScrollbar) {
+      optShowScrollbar.addEventListener('change', () => {
+        settings.showScrollbar = optShowScrollbar.checked;
+        applyScrollbarVisibility(settings.showScrollbar);
+        saveSettings();
+      });
+    }
     optTheme.addEventListener('change', () => {
       settings.theme = optTheme.value;
       applyTheme(settings.theme);
@@ -218,6 +245,9 @@
       state.hostName = data.hostName || 'Windows PC';
       if (data.version) {
         state.hostVersion = data.version;
+        if (appVersionBadge) {
+          appVersionBadge.textContent = `v${data.version}`;
+        }
         if (updateBadge && updateBadge.className === 'driver-badge') {
           updateBadge.textContent = `v${data.version}`;
         }
@@ -740,6 +770,54 @@
       showHud('Right Click');
     });
     btnDragLock.addEventListener('click', () => toggleDragLock(!state.dragLocked));
+
+    // Dedicated right-side vertical scrollbar (works alongside 2-finger scroll)
+    if (trackpadScrollbar) {
+      let scrollPointerId = null;
+      let lastScrollY = 0;
+      let startScrollY = 0;
+
+      const updateThumb = (dyFromStart) => {
+        if (!trackpadScrollThumb) return;
+        const maxOffset = Math.max(0, (trackpadScrollbar.clientHeight - trackpadScrollThumb.clientHeight) / 2 - 8);
+        const clamped = Math.max(-maxOffset, Math.min(maxOffset, dyFromStart));
+        trackpadScrollThumb.style.transform = `translateY(${clamped}px)`;
+      };
+
+      const endScroll = (e) => {
+        if (scrollPointerId === null || (e && e.pointerId !== scrollPointerId)) return;
+        scrollPointerId = null;
+        trackpadScrollbar.classList.remove('is-scrolling');
+        if (trackpadScrollThumb) {
+          trackpadScrollThumb.style.transform = 'translateY(0px)';
+        }
+      };
+
+      trackpadScrollbar.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        scrollPointerId = e.pointerId;
+        lastScrollY = e.clientY;
+        startScrollY = e.clientY;
+        trackpadScrollbar.classList.add('is-scrolling');
+        try { trackpadScrollbar.setPointerCapture(e.pointerId); } catch (_) {}
+      });
+
+      trackpadScrollbar.addEventListener('pointermove', (e) => {
+        if (scrollPointerId === null || e.pointerId !== scrollPointerId) return;
+        e.preventDefault();
+        const rawDY = e.clientY - lastScrollY;
+        lastScrollY = e.clientY;
+        const dir = settings.naturalScroll ? 1 : -1;
+        const scale = 3.2 * settings.scrollSpeed;
+        queueScrollDelta(0, rawDY * scale * dir);
+        updateThumb(e.clientY - startScrollY);
+        showHud('Scroll');
+      });
+
+      trackpadScrollbar.addEventListener('pointerup', endScroll);
+      trackpadScrollbar.addEventListener('pointercancel', endScroll);
+      trackpadScrollbar.addEventListener('lostpointercapture', endScroll);
+    }
   }
 
   function toggleDragLock(enable) {
@@ -1564,6 +1642,93 @@
     });
   }
 
+  function initConfirmActions() {
+    if (!confirmDialog) return;
+
+    const sendPowerAction = async (action) => {
+      if (!state.token) return;
+      const label = action === 'restart' ? 'Restarting PC…' : 'Shutting down PC…';
+      try {
+        const res = await fetch('/api/system/power', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${state.token}`,
+          },
+          body: JSON.stringify({ action }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          alert(data.error || `Could not ${action} PC.`);
+          return;
+        }
+        returnToLockView(label);
+      } catch (_) {
+        alert(`Network error sending ${action} request.`);
+      }
+    };
+
+    const actions = {
+      kill_window: {
+        title: 'Kill active app?',
+        getMessage: () => 'This sends Alt+F4 to close the currently focused window on your PC. Any unsaved work in that app may be lost.',
+        confirmLabel: 'Kill App (Alt+F4)',
+        run: async () => {
+          sendRaw({ type: 'combo', modifiers: ['alt'], key: 'f4' });
+          updateLastSent('alt+f4');
+        },
+      },
+      restart: {
+        title: 'Restart PC?',
+        getMessage: () => `Are you sure you want to restart ${state.hostName}? All open apps will close and DeskTap will disconnect.`,
+        confirmLabel: 'Restart PC',
+        run: async () => {
+          await sendPowerAction('restart');
+        },
+      },
+      shutdown: {
+        title: 'Shutdown PC?',
+        getMessage: () => `Are you sure you want to shut down ${state.hostName}? All open apps will close and DeskTap will disconnect.`,
+        confirmLabel: 'Shutdown PC',
+        run: async () => {
+          await sendPowerAction('shutdown');
+        },
+      },
+    };
+
+    let pendingAction = null;
+
+    const closeConfirm = () => {
+      pendingAction = null;
+      if (confirmDialog.open) confirmDialog.close();
+    };
+
+    closeConfirmBtn.addEventListener('click', closeConfirm);
+    confirmCancelBtn.addEventListener('click', closeConfirm);
+    confirmDialog.addEventListener('close', () => {
+      pendingAction = null;
+    });
+
+    confirmOkBtn.addEventListener('click', async () => {
+      const act = pendingAction;
+      closeConfirm();
+      if (act) await act.run();
+    });
+
+    document.querySelectorAll('[data-confirm-action]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const cfg = actions[btn.dataset.confirmAction];
+        if (!cfg) return;
+        pendingAction = cfg;
+        confirmTitle.textContent = cfg.title;
+        confirmMessage.textContent = cfg.getMessage();
+        confirmOkBtn.textContent = cfg.confirmLabel;
+        confirmDialog.showModal();
+        confirmCancelBtn.focus();
+      });
+    });
+  }
+
   // ---------- Form Wiring & Boot ----------
   pinForm.addEventListener('submit', (e) => {
     e.preventDefault();
@@ -1596,6 +1761,7 @@
   initSettingsUI();
   initTrackpad();
   initKeyboard();
+  initConfirmActions();
   initMicUI();
   initUpdateUI();
   fetchInfo().then((ok) => {

@@ -406,3 +406,103 @@ func TestUpdateEndpointsAuthCheckAndApply(t *testing.T) {
 	}
 }
 
+func TestSystemPowerEndpoint(t *testing.T) {
+	cfg := config.Default()
+	pinReady := make(chan string, 1)
+	mgr := auth.NewManager(cfg, auth.Callbacks{
+		OnPINRequested: func(ch auth.PendingChallenge) {
+			pinReady <- ch.PIN
+		},
+	})
+	var gotActions []string
+	srv := New(cfg, mgr, &input.MockController{}, web.FS(), Options{
+		OnPowerAction: func(action string) error {
+			gotActions = append(gotActions, action)
+			return nil
+		},
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Unauthenticated request rejected
+	resp, err := http.Post(ts.URL+"/api/system/power", "application/json", bytes.NewBufferString(`{"action":"shutdown"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated status = %d, want 401", resp.StatusCode)
+	}
+
+	// GET rejected
+	getResp, err := http.Get(ts.URL + "/api/system/power")
+	if err != nil {
+		t.Fatal(err)
+	}
+	getResp.Body.Close()
+	if getResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET status = %d, want 405", getResp.StatusCode)
+	}
+
+	// Pair session
+	reqResp, err := http.Post(ts.URL+"/api/session/request", "application/json", bytes.NewBufferString(`{"deviceName":"Test Phone"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reqData struct {
+		ChallengeID string `json:"challengeId"`
+	}
+	_ = json.NewDecoder(reqResp.Body).Decode(&reqData)
+	reqResp.Body.Close()
+
+	pin := <-pinReady
+	verBody, _ := json.Marshal(map[string]string{"challengeId": reqData.ChallengeID, "pin": pin})
+	verResp, err := http.Post(ts.URL+"/api/session/verify", "application/json", bytes.NewReader(verBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var verData struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(verResp.Body).Decode(&verData)
+	verResp.Body.Close()
+
+	doPower := func(payload string) int {
+		req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/system/power", bytes.NewBufferString(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+verData.Token)
+		req.Header.Set("Content-Type", "application/json")
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body.Close()
+		return r.StatusCode
+	}
+
+	// Invalid action rejected
+	if code := doPower(`{"action":"format"}`); code != http.StatusBadRequest {
+		t.Fatalf("invalid action status = %d, want 400", code)
+	}
+
+	// Paused PC rejects power action
+	mgr.SetPaused(true)
+	if code := doPower(`{"action":"shutdown"}`); code != http.StatusConflict {
+		t.Fatalf("paused status = %d, want 409", code)
+	}
+	mgr.SetPaused(false)
+
+	// Valid shutdown & restart
+	if code := doPower(`{"action":"shutdown"}`); code != http.StatusOK {
+		t.Fatalf("shutdown status = %d, want 200", code)
+	}
+	if code := doPower(`{"action":"restart"}`); code != http.StatusOK {
+		t.Fatalf("restart status = %d, want 200", code)
+	}
+	if len(gotActions) != 2 || gotActions[0] != "shutdown" || gotActions[1] != "restart" {
+		t.Fatalf("gotActions = %v, want [shutdown restart]", gotActions)
+	}
+}
+
