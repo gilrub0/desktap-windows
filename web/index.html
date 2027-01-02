@@ -367,7 +367,7 @@
 
       <label class="toggle-row">
         <input id="opt-natural-scroll" type="checkbox" checked>
-        <span>Natural scrolling (2-finger drag moves content)</span>
+        <span>Natural scrolling (2-finger trackpad)</span>
       </label>
 
       <label class="toggle-row">
@@ -375,9 +375,18 @@
         <span>Tap trackpad to click</span>
       </label>
 
-      <label class="toggle-row">
-        <input id="opt-show-scrollbar" type="checkbox" checked>
-        <span>Show scrollbar on right side of trackpad</span>
+      <div class="setting-row">
+        <label for="opt-scrollbar-position">Scroll Bar</label>
+        <select id="opt-scrollbar-position" class="select-control">
+          <option value="right">Right side</option>
+          <option value="left">Left side</option>
+          <option value="off">Off</option>
+        </select>
+      </div>
+
+      <label id="opt-scrollbar-natural-row" class="toggle-row">
+        <input id="opt-scrollbar-natural" type="checkbox">
+        <span>Natural scrolling (scroll bar)</span>
       </label>
 
       <div class="setting-row">
@@ -408,14 +417,14 @@
       <div class="setting-row">
         <div class="setting-label-row">
           <span>Version</span>
-          <span id="app-version-badge" class="driver-badge">v1.3.0</span>
+          <span id="app-version-badge" class="driver-badge">v1.3.1</span>
         </div>
       </div>
 
       <div class="setting-row">
         <div class="setting-label-row">
           <span>DeskTap Updates</span>
-          <span id="update-badge" class="driver-badge">v1.3.0</span>
+          <span id="update-badge" class="driver-badge">v1.3.1</span>
         </div>
         <p id="update-desc" class="muted">
           Check GitHub Releases for a newer DeskTap version on your PC.

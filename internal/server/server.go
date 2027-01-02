@@ -23,7 +23,7 @@ import (
 	"desktap/internal/updater"
 )
 
-const AppVersion = "1.3.0"
+const AppVersion = "1.3.1"
 
 // Options configures optional capabilities on DeskTap's HTTP/WebSocket Server.
 type Options struct {

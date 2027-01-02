@@ -9,7 +9,8 @@
     scrollSpeed: 1.4,
     naturalScroll: true,
     tapToClick: true,
-    showScrollbar: true,
+    scrollbarPosition: 'right', // 'right' | 'left' | 'off'
+    scrollbarNaturalScroll: false,
     theme: 'system',
     micGain: 1.0,
     micNoiseSuppression: true,
@@ -113,7 +114,9 @@
   const optScrollVal = $('opt-scroll-val');
   const optNaturalScroll = $('opt-natural-scroll');
   const optTapClick = $('opt-tap-click');
-  const optShowScrollbar = $('opt-show-scrollbar');
+  const optScrollbarPosition = $('opt-scrollbar-position');
+  const optScrollbarNatural = $('opt-scrollbar-natural');
+  const optScrollbarNaturalRow = $('opt-scrollbar-natural-row');
   const optTheme = $('opt-theme');
 
   const confirmDialog = $('confirm-dialog');
@@ -151,7 +154,15 @@
   function loadSettings() {
     try {
       const raw = localStorage.getItem(SETTINGS_KEY);
-      if (raw) return { ...defaultSettings, ...JSON.parse(raw) };
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        // Migrate legacy boolean showScrollbar setting if present
+        if (parsed.scrollbarPosition === undefined && typeof parsed.showScrollbar === 'boolean') {
+          parsed.scrollbarPosition = parsed.showScrollbar ? 'right' : 'off';
+        }
+        delete parsed.showScrollbar;
+        return { ...defaultSettings, ...parsed };
+      }
     } catch (_) {}
     return { ...defaultSettings };
   }
@@ -170,22 +181,34 @@
     }
   }
 
-  function applyScrollbarVisibility(show) {
+  function applyScrollbarPosition(pos) {
+    const normalized = pos === 'left' || pos === 'off' ? pos : 'right';
+    const row = trackpadSurface ? trackpadSurface.parentElement : null;
     if (trackpadScrollbar) {
-      trackpadScrollbar.hidden = !show;
+      trackpadScrollbar.hidden = normalized === 'off';
+    }
+    if (row) {
+      row.classList.toggle('is-scrollbar-left', normalized === 'left');
+    }
+    if (optScrollbarNatural) {
+      optScrollbarNatural.disabled = normalized === 'off';
+    }
+    if (optScrollbarNaturalRow) {
+      optScrollbarNaturalRow.classList.toggle('is-disabled', normalized === 'off');
     }
   }
 
   function initSettingsUI() {
     applyTheme(settings.theme);
-    applyScrollbarVisibility(settings.showScrollbar);
+    applyScrollbarPosition(settings.scrollbarPosition);
     optSensitivity.value = String(settings.sensitivity);
     optSensitivityVal.textContent = `${settings.sensitivity.toFixed(1)}x`;
     optScroll.value = String(settings.scrollSpeed);
     optScrollVal.textContent = `${settings.scrollSpeed.toFixed(1)}x`;
     optNaturalScroll.checked = !!settings.naturalScroll;
     optTapClick.checked = !!settings.tapToClick;
-    if (optShowScrollbar) optShowScrollbar.checked = !!settings.showScrollbar;
+    if (optScrollbarPosition) optScrollbarPosition.value = settings.scrollbarPosition || 'right';
+    if (optScrollbarNatural) optScrollbarNatural.checked = !!settings.scrollbarNaturalScroll;
     optTheme.value = settings.theme;
 
     optSensitivity.addEventListener('input', () => {
@@ -206,10 +229,16 @@
       settings.tapToClick = optTapClick.checked;
       saveSettings();
     });
-    if (optShowScrollbar) {
-      optShowScrollbar.addEventListener('change', () => {
-        settings.showScrollbar = optShowScrollbar.checked;
-        applyScrollbarVisibility(settings.showScrollbar);
+    if (optScrollbarPosition) {
+      optScrollbarPosition.addEventListener('change', () => {
+        settings.scrollbarPosition = optScrollbarPosition.value;
+        applyScrollbarPosition(settings.scrollbarPosition);
+        saveSettings();
+      });
+    }
+    if (optScrollbarNatural) {
+      optScrollbarNatural.addEventListener('change', () => {
+        settings.scrollbarNaturalScroll = optScrollbarNatural.checked;
         saveSettings();
       });
     }
@@ -807,7 +836,7 @@
         e.preventDefault();
         const rawDY = e.clientY - lastScrollY;
         lastScrollY = e.clientY;
-        const dir = settings.naturalScroll ? 1 : -1;
+        const dir = settings.scrollbarNaturalScroll ? 1 : -1;
         const scale = 3.2 * settings.scrollSpeed;
         queueScrollDelta(0, rawDY * scale * dir);
         updateThumb(e.clientY - startScrollY);

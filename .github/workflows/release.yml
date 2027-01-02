@@ -53,7 +53,7 @@ jobs:
             '3. Scan the **Connect QR Code** (`https://<LAN-IP>:8765`) with your phone on the same Wi-Fi network, accept the local HTTPS certificate once, and enter the 6-digit PIN shown on your PC screen.',
             '',
             '### Highlights',
-            '- **Trackpad Scrollbar**: Dedicated vertical scrollbar strip on the right side of the trackpad (works alongside 2-finger scroll, toggleable in Settings).',
+            '- **Trackpad Scroll Bar**: Dedicated vertical scroll bar menu (**Right side**, **Left side**, or **Off**) with separate **Natural scrolling (scroll bar)** and **Natural scrolling (2-finger trackpad)** settings.',
             '- **Guarded System Actions**: Added **Kill App (Alt+F4)**, **Restart PC**, and **Shutdown PC** buttons to the Keys screen, each protected by an "Are you sure?" confirmation modal.',
             '- **Version Info**: Added a **Version** row to both the Windows System Tray menu and the web app Settings modal.',
             '- **Manual Self-Updater**: Check GitHub Releases for updates directly from the **Windows System Tray** (`Check for Updates...`) or **Phone Settings** (`DeskTap Updates`) with mandatory SHA-256 verification and clean in-place restart handover (no UAC prompt required).',
