@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -29,6 +30,33 @@ import (
 	"desktap/web"
 )
 
+func initLogFile(headless bool) func() {
+	dir := config.DataDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return func() {}
+	}
+	logPath := filepath.Join(dir, "desktap.log")
+	const maxLogBytes = 2 << 20 // 2 MiB
+	if info, err := os.Stat(logPath); err == nil && info.Size() > maxLogBytes {
+		backup := logPath + ".1"
+		_ = os.Remove(backup)
+		_ = os.Rename(logPath, backup)
+	}
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return func() {}
+	}
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+	if headless {
+		log.SetOutput(io.MultiWriter(os.Stderr, f))
+	} else {
+		log.SetOutput(f)
+	}
+	return func() {
+		_ = f.Close()
+	}
+}
+
 func main() {
 	portFlag := flag.Int("port", 0, "TCP port to listen on (overrides config.json)")
 	showQRFlag := flag.Bool("show-qr", false, "Open the Connect QR Code window immediately on start")
@@ -43,6 +71,10 @@ func main() {
 	targetDirFlag := flag.String("target-dir", "", "Internal: install target directory passed across UAC")
 	targetUserFlag := flag.String("target-user", "", "Internal: Windows logon user passed across UAC")
 	flag.Parse()
+
+	closeLog := initLogFile(*headlessFlag)
+	defer closeLog()
+	log.Printf("[DeskTap] Starting v%s (pid=%d, args=%v)", server.AppVersion, os.Getpid(), os.Args[1:])
 
 	updater.CleanupOldExecutable("")
 

@@ -366,8 +366,9 @@ func BuildRelaunchArgs(port int, headless bool, isInstalledDir bool) []string {
 }
 
 // RelaunchUpdatedBinary launches the newly swapped DeskTap executable after an in-place update.
-// When running from the installed directory, it prefers starting the Scheduled Task so HighestAvailable
-// elevation is preserved without any UAC prompt, falling back to direct execution if the task is absent.
+// It executes the binary directly rather than calling `schtasks.exe /Run`, because the Task Scheduler
+// task uses MultipleInstancesPolicy=IgnoreNew and silently ignores /Run while the old process is still exiting.
+// Launching directly also inherits the current process's elevated token with no UAC prompt.
 func RelaunchUpdatedBinary(port int, headless bool) error {
 	exe, err := os.Executable()
 	if err != nil {
@@ -378,12 +379,6 @@ func RelaunchUpdatedBinary(port int, headless bool) error {
 	}
 
 	inInstallDir := IsRunningFromInstallDir()
-	if !headless && inInstallDir {
-		if _, taskErr := runHidden("schtasks.exe", "/Run", "/TN", TaskName); taskErr == nil {
-			return nil
-		}
-	}
-
 	args := BuildRelaunchArgs(port, headless, inInstallDir)
 	cmd := exec.Command(exe, args...)
 	cmd.Dir = filepath.Dir(exe)
